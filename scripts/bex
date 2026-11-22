@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="/home/ronald_rump/Projects/bex"
+cd "$PROJECT_DIR"
+
+export MIX_ENV="${MIX_ENV:-prod}"
+
+if [ ! -d "_build/${MIX_ENV}/lib/bex/ebin" ]; then
+  mix compile
+fi
+
+exec mix run --no-compile -e "Bex.run()"

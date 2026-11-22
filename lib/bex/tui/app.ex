@@ -1,0 +1,447 @@
+defmodule Bex.TUI.App do
+  @moduledoc """
+  `ExRatatui.App` implementing the canonical BitchX / `bitchtea` chrome layout:
+
+      Row 0:     Header bar (server/nick/theme/clock)
+      Row 1:     Topic bar ([channel] [+nt] topic ... N users)
+      Row 2:     Heavy separator (━)
+      Middle:    Full-width chat viewport (or split pane via /window split)
+      Status-1:  Light separator (─)
+      Status:    BitchX status bar ([Win] [nick] [target] [server] [Act: ...])
+      Status+1:  Light separator (─)
+      Bottom:    Custom grapheme-safe BitchX input band (2 rows)
+  """
+
+  use ExRatatui.App
+
+  alias ExRatatui.Event
+  alias ExRatatui.Layout
+  alias ExRatatui.Layout.Rect
+  alias ExRatatui.Style
+  alias ExRatatui.Text.{Line, Span}
+  alias ExRatatui.Widgets.Paragraph
+
+  alias Bex.Bus
+  alias Bex.Commands
+  alias Bex.Store
+  alias Bex.Transport
+  alias Bex.TUI.Input
+  alias Bex.Windows
+
+  defstruct input: Input.new(),
+            snapshot: nil,
+            clock: "00:00:00",
+            stop_vm?: false
+
+  @impl true
+  def mount(opts) do
+    Bus.subscribe(:ui)
+    Process.send_after(self(), :clock_tick, 1_000)
+
+    state = %__MODULE__{
+      input: Input.new(),
+      snapshot: Windows.snapshot(),
+      clock: now_clock(),
+      stop_vm?: Keyword.get(opts, :stop_vm?, false)
+    }
+
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_info({:bex_bus, :ui, _msg}, state) do
+    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  end
+
+  def handle_info(:clock_tick, state) do
+    Process.send_after(self(), :clock_tick, 1_000)
+    {:noreply, %{state | clock: now_clock()}}
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  @impl true
+  def handle_event(%Event.Key{kind: kind}, state) when kind not in ["press", "repeat", nil] do
+    {:noreply, state, render?: false}
+  end
+
+  # Clean exit on Ctrl+C
+  def handle_event(%Event.Key{code: "c", modifiers: mods}, state) when is_list(mods) do
+    if "ctrl" in mods do
+      Commands.execute_input("/quit Ctrl+C")
+      {:stop, state}
+    else
+      {:noreply, %{state | input: Input.insert(state.input, "c")}}
+    end
+  end
+
+  # Window switching: Alt+1..9
+  def handle_event(%Event.Key{code: digit, modifiers: mods}, state)
+      when digit in ~w(1 2 3 4 5 6 7 8 9) and is_list(mods) do
+    if "alt" in mods do
+      Windows.switch_to(String.to_integer(digit))
+      {:noreply, %{state | snapshot: Windows.snapshot()}}
+    else
+      {:noreply, %{state | input: Input.insert(state.input, digit)}}
+    end
+  end
+
+  # Ctrl+X => next window (classic ircII/BitchX binding)
+  def handle_event(%Event.Key{code: "x", modifiers: mods}, state) when is_list(mods) do
+    if "ctrl" in mods do
+      Windows.next_window()
+      {:noreply, %{state | snapshot: Windows.snapshot()}}
+    else
+      {:noreply, %{state | input: Input.insert(state.input, "x")}}
+    end
+  end
+
+  # Alt+Left / Alt+Right => prev / next window
+  def handle_event(%Event.Key{code: "left", modifiers: mods}, state) do
+    if "alt" in mods do
+      Windows.prev_window()
+      {:noreply, %{state | snapshot: Windows.snapshot()}}
+    else
+      {:noreply, %{state | input: Input.move_left(state.input)}}
+    end
+  end
+
+  def handle_event(%Event.Key{code: "right", modifiers: mods}, state) do
+    if "alt" in mods do
+      Windows.next_window()
+      {:noreply, %{state | snapshot: Windows.snapshot()}}
+    else
+      {:noreply, %{state | input: Input.move_right(state.input)}}
+    end
+  end
+
+  # Scrollback
+  def handle_event(%Event.Key{code: "page_up"}, state) do
+    Windows.scroll(10)
+    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  end
+
+  def handle_event(%Event.Key{code: "page_down"}, state) do
+    Windows.scroll(-10)
+    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  end
+
+  def handle_event(%Event.Mouse{kind: "scroll_up"}, state) do
+    Windows.scroll(3)
+    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  end
+
+  def handle_event(%Event.Mouse{kind: "scroll_down"}, state) do
+    Windows.scroll(-3)
+    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  end
+
+  # Submit input
+  def handle_event(%Event.Key{code: "enter"}, state) do
+    {line, next_input} = Input.submit(state.input)
+    Windows.scroll_bottom()
+
+    case Commands.execute_input(line) do
+      :quit -> {:stop, %{state | input: next_input}}
+      :ok -> {:noreply, %{state | input: next_input, snapshot: Windows.snapshot()}}
+    end
+  end
+
+  # Tab completion
+  def handle_event(%Event.Key{code: "tab"}, state) do
+    nicks = if state.snapshot, do: state.snapshot.active.nicks, else: []
+    input = Input.tab_complete(state.input, Commands.known_commands(), nicks)
+    {:noreply, %{state | input: input}}
+  end
+
+  # History & basic navigation
+  def handle_event(%Event.Key{code: "up"}, state), do: {:noreply, %{state | input: Input.history_prev(state.input)}}
+  def handle_event(%Event.Key{code: "down"}, state), do: {:noreply, %{state | input: Input.history_next(state.input)}}
+  def handle_event(%Event.Key{code: "home"}, state), do: {:noreply, %{state | input: Input.move_home(state.input)}}
+  def handle_event(%Event.Key{code: "end"}, state), do: {:noreply, %{state | input: Input.move_end(state.input)}}
+  def handle_event(%Event.Key{code: "backspace"}, state), do: {:noreply, %{state | input: Input.backspace(state.input)}}
+  def handle_event(%Event.Key{code: "delete"}, state), do: {:noreply, %{state | input: Input.delete(state.input)}}
+
+  # Emacs bindings & printable chars
+  def handle_event(%Event.Key{code: code, modifiers: mods}, state) when is_binary(code) do
+    cond do
+      "ctrl" in mods and code == "a" ->
+        {:noreply, %{state | input: Input.move_home(state.input)}}
+
+      "ctrl" in mods and code == "e" ->
+        {:noreply, %{state | input: Input.move_end(state.input)}}
+
+      "ctrl" in mods and code == "k" ->
+        {:noreply, %{state | input: Input.kill_to_end(state.input)}}
+
+      "ctrl" in mods and code == "u" ->
+        {:noreply, %{state | input: Input.kill_to_start(state.input)}}
+
+      "ctrl" in mods and code == "w" ->
+        {:noreply, %{state | input: Input.kill_prev_word(state.input)}}
+
+      "ctrl" in mods and code == "l" ->
+        {:noreply, %{state | snapshot: Windows.snapshot()}}
+
+      "ctrl" in mods or "alt" in mods ->
+        {:noreply, state, render?: false}
+
+      String.length(code) == 1 ->
+        {:noreply, %{state | input: Input.insert(state.input, code)}}
+
+      true ->
+        {:noreply, state, render?: false}
+    end
+  end
+
+  def handle_event(%Event.Resize{}, state) do
+    {:noreply, state}
+  end
+
+  def handle_event(_other, state) do
+    {:noreply, state, render?: false}
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.stop_vm? do
+      System.stop(0)
+    end
+
+    :ok
+  end
+
+  # --- Rendering ---
+
+  @impl true
+  def render(state, frame) do
+    snap = state.snapshot || Windows.snapshot()
+    area = %Rect{x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)}
+
+    bg = Store.role_color("COLOR_BACKGROUND") || {:rgb, 12, 15, 18}
+    bar_bg = Store.role_color("COLOR_BAR_BG") || {:rgb, 26, 54, 93}
+    bar_fg = Store.role_color("COLOR_BAR_TEXT") || {:rgb, 248, 250, 252}
+    text_fg = Store.role_color("COLOR_TEXT") || {:rgb, 226, 232, 240}
+    dim_fg = Store.role_color("COLOR_DIM") || {:rgb, 100, 116, 139}
+    accent_fg = Store.role_color("COLOR_ACCENT") || {:rgb, 6, 182, 212}
+    sep_fg = Store.role_color("COLOR_SEPARATOR") || {:rgb, 30, 41, 59}
+    heavy_fg = Store.role_color("COLOR_HEAVY_SEP") || {:rgb, 51, 65, 85}
+    topic_bg = Store.role_color("COLOR_TOPIC_BG") || bg
+    input_bg = Store.role_color("COLOR_INPUT_BG") || bg
+
+    [header_r, topic_r, heavy_r, chat_r, sep1_r, status_r, sep2_r, input_r] =
+      Layout.split(area, :vertical, [
+        {:length, 1},
+        {:length, 1},
+        {:length, 1},
+        {:min, 1},
+        {:length, 1},
+        {:length, 1},
+        {:length, 1},
+        {:length, 2}
+      ])
+
+    active = snap.active
+    t_info = transport_info(active.transport_id)
+    theme_name = Store.get_var("THEME", "bx")
+
+    # 1. Header bar
+    header_left =
+      " bex — #{t_info.protocol}://#{t_info.host} · #{t_info.nick} [theme:#{theme_name}] [wins:#{snap.window_count}]"
+
+    header_right = " #{state.clock} "
+    header_text = pad_between(header_left, header_right, header_r.width)
+
+    header_widget = %Paragraph{
+      text: header_text,
+      style: %Style{fg: bar_fg, bg: bar_bg, modifiers: [:bold]}
+    }
+
+    # 2. Topic bar
+    chan_label = active.target || active.name
+    tally = if active.target, do: " #{length(active.nicks)} users ", else: " #{t_info.nick} "
+    topic_budget = max(4, topic_r.width - String.length(chan_label) - String.length(tally) - 10)
+    topic_str = truncate(active.topic, topic_budget)
+    pad_len = max(1, topic_r.width - String.length(chan_label) - String.length(topic_str) - String.length(tally) - 8)
+
+    topic_line =
+      Line.new([
+        Span.new(" [#{chan_label}] ", style: %Style{fg: accent_fg, bg: topic_bg, modifiers: [:bold]}),
+        Span.new("[+] ", style: %Style{fg: Store.palette_rgb(8) || accent_fg, bg: topic_bg, modifiers: [:bold]}),
+        Span.new(topic_str, style: %Style{fg: dim_fg, bg: topic_bg}),
+        Span.new(String.duplicate(" ", pad_len), style: %Style{bg: topic_bg}),
+        Span.new(tally, style: %Style{fg: accent_fg, bg: topic_bg})
+      ])
+
+    topic_widget = %Paragraph{text: topic_line, style: %Style{bg: topic_bg}}
+
+    # 3. Heavy separator
+    heavy_widget = %Paragraph{
+      text: String.duplicate("━", heavy_r.width),
+      style: %Style{fg: heavy_fg, bg: bg}
+    }
+
+    # 4. Chat viewport(s)
+    chat_widgets =
+      case snap.split do
+        nil ->
+          [render_chat_pane(active, chat_r, text_fg, bg, accent_fg)]
+
+        split_win ->
+          [top_r, div_r, bot_r] =
+            Layout.split(chat_r, :vertical, [{:percentage, 45}, {:length, 1}, {:min, 1}])
+
+          div_label = " ── [Win #{split_win.refnum}: #{split_win.target || split_win.name}] "
+          div_fill = String.duplicate("─", max(0, div_r.width - String.length(div_label)))
+
+          divider = %Paragraph{
+            text: div_label <> div_fill,
+            style: %Style{fg: accent_fg, bg: bg, modifiers: [:bold]}
+          }
+
+          [
+            render_chat_pane(split_win, top_r, text_fg, bg, accent_fg),
+            {divider, div_r},
+            render_chat_pane(active, bot_r, text_fg, bg, accent_fg)
+          ]
+      end
+
+    # 5. Status bar & separators
+    light_sep = fn rect ->
+      {%Paragraph{
+         text: String.duplicate("─", rect.width),
+         style: %Style{fg: sep_fg, bg: bg}
+       }, rect}
+    end
+
+    act_str =
+      case snap.activity_refs do
+        [] -> ""
+        refs -> " [Act: #{Enum.join(refs, ",")}]"
+      end
+
+    more_str = if active.scroll_offset > 0, do: " [MORE:#{active.scroll_offset}]", else: ""
+
+    demo_str =
+      case Map.get(t_info, :demo_agents, 0) do
+        n when n > 0 -> " [demo:#{n}]"
+        _ -> ""
+      end
+
+    status_left =
+      " [#{active.refnum}/#{snap.window_count}] [#{t_info.nick}] [#{chan_label}] [#{active.transport_id}]#{act_str}#{more_str}#{demo_str}"
+
+    status_right = " Alt+1..9 | ^X | PgUp/Dn | /help "
+    status_text = pad_between(status_left, status_right, status_r.width)
+
+    status_widget = %Paragraph{
+      text: status_text,
+      style: %Style{fg: bar_fg, bg: bar_bg, modifiers: [:bold]}
+    }
+
+    # 6. Custom BitchX Input bar
+    prompt = " [#{chan_label}] ❯ "
+    prompt_style = %Style{fg: accent_fg, bg: input_bg, modifiers: [:bold]}
+    text_style = %Style{fg: text_fg, bg: input_bg}
+    cursor_style = %Style{fg: input_bg, bg: accent_fg, modifiers: [:bold]}
+    input_line = Input.render_line(state.input, prompt, prompt_style, text_style, cursor_style)
+
+    input_widget = %Paragraph{
+      text: input_line,
+      style: %Style{fg: text_fg, bg: input_bg},
+      wrap: true
+    }
+
+    [
+      {header_widget, header_r},
+      {topic_widget, topic_r},
+      {heavy_widget, heavy_r}
+    ] ++
+      chat_widgets ++
+      [
+        light_sep.(sep1_r),
+        {status_widget, status_r},
+        light_sep.(sep2_r),
+        {input_widget, input_r}
+      ]
+  end
+
+  defp render_chat_pane(win, %Rect{height: h, width: w} = rect, text_fg, bg, _accent_fg) do
+    visible_lines = slice_bottom(win.lines, max(1, h), win.scroll_offset, max(1, w))
+
+    widget = %Paragraph{
+      text: visible_lines,
+      style: %Style{fg: text_fg, bg: bg},
+      wrap: true
+    }
+
+    {widget, rect}
+  end
+
+  # Keeps the newest lines pinned at the bottom like ircII/BitchX while
+  # accounting for estimated soft-wraps so the bottom line stays in view.
+  defp slice_bottom([], _height, _offset, _width), do: [Line.new([Span.new("")])]
+
+  defp slice_bottom(lines, height, offset, width) do
+    total = length(lines)
+    end_idx = max(1, total - offset)
+    prefix = Enum.take(lines, end_idx)
+
+    {kept, _rows} =
+      prefix
+      |> Enum.reverse()
+      |> Enum.reduce_while({[], 0}, fn line, {acc, used} ->
+        len = line_char_len(line)
+        rows = max(1, div(max(0, len - 1), max(1, width)) + 1)
+
+        if used + rows > height and acc != [] do
+          {:halt, {acc, used}}
+        else
+          {:cont, {[line | acc], used + rows}}
+        end
+      end)
+
+    kept
+  end
+
+  defp line_char_len(%Line{spans: spans}) do
+    Enum.reduce(spans, 0, fn %Span{content: c}, acc -> acc + String.length(c) end)
+  end
+
+  defp transport_info(transport_id) do
+    case Transport.lookup(transport_id) do
+      {:ok, {mod, pid}} ->
+        mod.info(pid)
+
+      :error ->
+        %{protocol: :none, host: "disconnected", nick: Store.get_var("NICK", "sERFR97"), demo_agents: 0}
+    end
+  end
+
+  defp pad_between(left, right, width) do
+    l_len = String.length(left)
+    r_len = String.length(right)
+
+    cond do
+      l_len + r_len >= width ->
+        String.slice(left, 0, max(0, width - r_len)) <> right
+
+      true ->
+        left <> String.duplicate(" ", width - l_len - r_len) <> right
+    end
+  end
+
+  defp truncate(str, max_len) when byte_size(str) <= max_len, do: str
+
+  defp truncate(str, max_len) do
+    if String.length(str) <= max_len do
+      str
+    else
+      String.slice(str, 0, max(1, max_len - 1)) <> "…"
+    end
+  end
+
+  defp now_clock do
+    Calendar.strftime(DateTime.utc_now(), "%H:%M:%S")
+  end
+end

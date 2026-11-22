@@ -1,0 +1,297 @@
+defmodule Bex.Store do
+  @moduledoc """
+  Owns ETS tables for shared mutable client state (palette, FSET templates,
+  /ON hooks, /ALIAS commands, /SET variables) so 50+ concurrent transports and
+  script processes can read O(1) without bottlenecking a GenServer.
+  """
+
+  use GenServer
+
+  @fset_table :bex_fset
+  @palette_table :bex_palette
+  @hooks_table :bex_hooks
+  @aliases_table :bex_aliases
+  @vars_table :bex_vars
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_opts) do
+    create_table(@fset_table, :set)
+    create_table(@palette_table, :set)
+    create_table(@hooks_table, :ordered_set)
+    create_table(@aliases_table, :set)
+    create_table(@vars_table, :set)
+
+    load_defaults()
+    load_theme("bx")
+
+    {:ok, %{theme: "bx"}}
+  end
+
+  defp create_table(name, type) do
+    if :ets.whereis(name) == :undefined do
+      :ets.new(name, [type, :public, :named_table, read_concurrency: true, write_concurrency: true])
+    end
+  end
+
+  # --- FSET & Palette ---
+
+  @spec put_fset(String.t(), String.t()) :: :ok
+  def put_fset(name, value) when is_binary(name) and is_binary(value) do
+    key = String.upcase(String.trim(name))
+    val = unquote_val(value)
+    :ets.insert(@fset_table, {key, val})
+
+    case key do
+      "PALETTE_" <> slot_str ->
+        with {slot, ""} <- Integer.parse(slot_str),
+             {:ok, rgb} <- parse_hex(val) do
+          :ets.insert(@palette_table, {slot, rgb})
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  @spec get_fset(String.t(), String.t()) :: String.t()
+  def get_fset(name, default \\ "") do
+    key = String.upcase(name)
+
+    case :ets.lookup(@fset_table, key) do
+      [{^key, val}] -> val
+      [] -> default
+    end
+  end
+
+  @spec list_fsets() :: [{String.t(), String.t()}]
+  def list_fsets do
+    @fset_table |> :ets.tab2list() |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  @spec palette_rgb(integer()) :: {:rgb, 0..255, 0..255, 0..255} | nil
+  def palette_rgb(slot) when is_integer(slot) do
+    case :ets.lookup(@palette_table, slot) do
+      [{^slot, rgb}] -> rgb
+      [] -> nil
+    end
+  end
+
+  @spec role_color(String.t()) :: {:rgb, 0..255, 0..255, 0..255} | nil
+  def role_color(role_name) do
+    val = get_fset(role_name, "") |> String.trim()
+
+    cond do
+      val == "" ->
+        nil
+
+      String.starts_with?(val, "#") ->
+        case parse_hex(val) do
+          {:ok, rgb} -> rgb
+          :error -> nil
+        end
+
+      true ->
+        case Integer.parse(val) do
+          {slot, ""} -> palette_rgb(slot)
+          _ -> nil
+        end
+    end
+  end
+
+  # --- Themes ---
+
+  @spec available_themes() :: [String.t()]
+  def available_themes do
+    dir = Path.join(priv_dir(), "defaults/themes")
+
+    case File.ls(dir) do
+      {:ok, files} -> Enum.sort(files)
+      _ -> []
+    end
+  end
+
+  @spec load_defaults() :: :ok
+  def load_defaults do
+    path = Path.join(priv_dir(), "defaults/fset")
+    load_fset_file(path)
+  end
+
+  @spec load_theme(String.t()) :: :ok | {:error, String.t()}
+  def load_theme(name) do
+    clean = name |> String.trim() |> String.downcase()
+    path = Path.join([priv_dir(), "defaults/themes", clean])
+
+    if File.regular?(path) do
+      load_defaults()
+      load_fset_file(path)
+      set_var("THEME", clean)
+      Bex.Bus.notify_ui({:theme_changed, clean})
+      :ok
+    else
+      {:error, "unknown theme #{inspect(clean)}; available: #{Enum.join(available_themes(), ", ")}"}
+    end
+  end
+
+  @spec load_fset_file(String.t()) :: :ok | {:error, term()}
+  def load_fset_file(path) do
+    case File.read(path) do
+      {:ok, content} ->
+        content
+        |> String.split("\n")
+        |> Enum.each(fn line ->
+          trimmed = String.trim(line)
+
+          cond do
+            trimmed == "" or String.starts_with?(trimmed, "#") ->
+              :ok
+
+            String.starts_with?(String.downcase(trimmed), "fset ") ->
+              rest = String.trim_leading(String.slice(trimmed, 5..-1//1))
+
+              case String.split(rest, ~r/\s+/, parts: 2) do
+                [k, v] -> put_fset(k, v)
+                [k] -> put_fset(k, "")
+                _ -> :ok
+              end
+
+            true ->
+              :ok
+          end
+        end)
+
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # --- Variables (/SET) ---
+
+  @spec set_var(String.t(), String.t()) :: :ok
+  def set_var(key, val) do
+    :ets.insert(@vars_table, {String.upcase(key), to_string(val)})
+    :ok
+  end
+
+  @spec get_var(String.t(), String.t()) :: String.t()
+  def get_var(key, default \\ "") do
+    k = String.upcase(key)
+
+    case :ets.lookup(@vars_table, k) do
+      [{^k, val}] -> val
+      [] -> default
+    end
+  end
+
+  @spec list_vars() :: [{String.t(), String.t()}]
+  def list_vars do
+    @vars_table |> :ets.tab2list() |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  # --- Aliases (/ALIAS) ---
+
+  @spec put_alias(String.t(), String.t()) :: :ok
+  def put_alias(name, body) do
+    :ets.insert(@aliases_table, {String.downcase(name), body})
+    :ok
+  end
+
+  @spec get_alias(String.t()) :: {:ok, String.t()} | :error
+  def get_alias(name) do
+    k = String.downcase(name)
+
+    case :ets.lookup(@aliases_table, k) do
+      [{^k, body}] -> {:ok, body}
+      [] -> :error
+    end
+  end
+
+  @spec list_aliases() :: [{String.t(), String.t()}]
+  def list_aliases do
+    @aliases_table |> :ets.tab2list() |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  # --- Hooks (/ON) ---
+
+  @spec put_hook(atom(), String.t(), boolean(), String.t()) :: :ok
+  def put_hook(event_type, pattern, suppress?, body) do
+    id = System.unique_integer([:monotonic, :positive])
+    :ets.insert(@hooks_table, {{event_type, id}, %{pattern: pattern, suppress?: suppress?, body: body}})
+    :ok
+  end
+
+  @spec delete_hooks(atom(), String.t() | :all) :: non_neg_integer()
+  def delete_hooks(event_type, :all) do
+    keys =
+      @hooks_table
+      |> :ets.tab2list()
+      |> Enum.filter(fn {{et, _}, _} -> et == event_type end)
+      |> Enum.map(&elem(&1, 0))
+
+    Enum.each(keys, &:ets.delete(@hooks_table, &1))
+    length(keys)
+  end
+
+  def delete_hooks(event_type, pattern) do
+    keys =
+      @hooks_table
+      |> :ets.tab2list()
+      |> Enum.filter(fn {{et, _}, %{pattern: p}} -> et == event_type and p == pattern end)
+      |> Enum.map(&elem(&1, 0))
+
+    Enum.each(keys, &:ets.delete(@hooks_table, &1))
+    length(keys)
+  end
+
+  @spec hooks_for(atom()) :: [map()]
+  def hooks_for(event_type) do
+    @hooks_table
+    |> :ets.tab2list()
+    |> Enum.filter(fn {{et, _}, _} -> et == event_type end)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  @spec list_hooks() :: [{atom(), map()}]
+  def list_hooks do
+    @hooks_table
+    |> :ets.tab2list()
+    |> Enum.map(fn {{et, _}, data} -> {et, data} end)
+  end
+
+  @spec parse_hex(String.t()) :: {:ok, {:rgb, 0..255, 0..255, 0..255}} | :error
+  def parse_hex("#" <> <<r::binary-size(2), g::binary-size(2), b::binary-size(2)>>) do
+    with {ri, ""} <- Integer.parse(r, 16),
+         {gi, ""} <- Integer.parse(g, 16),
+         {bi, ""} <- Integer.parse(b, 16) do
+      {:ok, {:rgb, ri, gi, bi}}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_hex(_), do: :error
+
+  defp unquote_val("\"\""), do: ""
+
+  defp unquote_val(v) do
+    if String.length(v) >= 2 and String.starts_with?(v, "\"") and String.ends_with?(v, "\"") do
+      String.slice(v, 1..-2//1)
+    else
+      v
+    end
+  end
+
+  defp priv_dir do
+    case :code.priv_dir(:bex) do
+      {:error, _} -> Path.expand("../../priv", __DIR__)
+      dir -> List.to_string(dir)
+    end
+  end
+end
