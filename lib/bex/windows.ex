@@ -4,18 +4,26 @@ defmodule Bex.Windows do
 
   Window `1` is always the Status/Console window. Joining a channel or opening
   a query binds a window `{transport_id, target}` with its own bounded
-  scrollback ring buffer, scroll offset, topic, nicklist, and unread activity
-  flag. Supports single-pane or horizontal split (`/window split`).
+  5,000-line O(1)-indexed ring buffer, pre-formatted `ExRatatui.Text.Line`
+  entries (lazily invalidated on theme/fset changes), scroll offset, topic,
+  nicklist, and unread activity flag.
+
+  Coalesces UI notifications via a `dirty?` flag and serves viewport-sized
+  snapshots so render and cross-process copy cost is strictly O(terminal rows),
+  independent of scrollback depth and concurrent agent count.
   """
 
   use GenServer
 
   alias Bex.Bus
   alias Bex.Format
+  alias ExRatatui.Text.{Line, Span}
 
   @max_scrollback 5_000
 
   defmodule Window do
+    @type entry :: {String.t(), Line.t(), non_neg_integer(), non_neg_integer()}
+
     @type t :: %__MODULE__{
             refnum: pos_integer(),
             name: String.t(),
@@ -23,7 +31,9 @@ defmodule Bex.Windows do
             target: String.t() | nil,
             topic: String.t(),
             nicks: [String.t()],
-            lines: :queue.queue(String.t()),
+            entries: %{optional(non_neg_integer()) => entry()},
+            head: non_neg_integer(),
+            tail: non_neg_integer(),
             line_count: non_neg_integer(),
             scroll_offset: non_neg_integer(),
             activity: :none | :activity | :highlight
@@ -36,7 +46,9 @@ defmodule Bex.Windows do
       target: nil,
       topic: "",
       nicks: [],
-      lines: :queue.new(),
+      entries: %{},
+      head: 0,
+      tail: 0,
       line_count: 0,
       scroll_offset: 0,
       activity: :none
@@ -45,7 +57,9 @@ defmodule Bex.Windows do
 
   defstruct windows: %{},
             active: 1,
-            split: nil
+            split: nil,
+            dirty?: false,
+            theme_version: 0
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -53,7 +67,11 @@ defmodule Bex.Windows do
 
   # --- Public API ---
 
-  def snapshot, do: GenServer.call(__MODULE__, :snapshot)
+  @spec snapshot(pos_integer(), pos_integer()) :: map()
+  def snapshot(height \\ 40, width \\ 120) do
+    GenServer.call(__MODULE__, {:snapshot, max(1, height), max(1, width)})
+  end
+
   def active_window, do: GenServer.call(__MODULE__, :active_window)
   def list_windows, do: GenServer.call(__MODULE__, :list_windows)
 
@@ -101,11 +119,14 @@ defmodule Bex.Windows do
   def bind_active(transport_id, target), do: GenServer.call(__MODULE__, {:bind_active, transport_id, target})
   def scroll(delta), do: GenServer.cast(__MODULE__, {:scroll, delta})
   def scroll_bottom, do: GenServer.cast(__MODULE__, :scroll_bottom)
+  def invalidate_styles, do: GenServer.call(__MODULE__, :invalidate_styles)
 
   # --- GenServer Callbacks ---
 
   @impl true
   def init(_opts) do
+    Bus.subscribe(:ui)
+
     status_win = %Window{
       refnum: 1,
       name: "status",
@@ -118,26 +139,57 @@ defmodule Bex.Windows do
   end
 
   @impl true
-  def handle_call(:snapshot, _from, state) do
+  def handle_info({:bex_bus, :ui, :theme_changed}, state) do
+    {:noreply, %{state | theme_version: state.theme_version + 1}}
+  end
+
+  def handle_info({:bex_bus, :ui, {:theme_changed, _name}}, state) do
+    {:noreply, %{state | theme_version: state.theme_version + 1}}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def handle_call({:snapshot, height, width}, _from, state) do
     active_win = Map.fetch!(state.windows, state.active)
     split_win = if state.split, do: Map.get(state.windows, state.split), else: nil
 
+    {active_h, split_h} =
+      if split_win do
+        top_h = max(1, div(height * 45, 100))
+        bot_h = max(1, height - top_h - 1)
+        {bot_h, top_h}
+      else
+        {height, 0}
+      end
+
+    {active_view, updated_active} = to_view(active_win, active_h, width, state.theme_version)
+    windows = Map.put(state.windows, state.active, updated_active)
+
+    {split_view, windows} =
+      if split_win do
+        {sv, updated_split} = to_view(split_win, split_h, width, state.theme_version)
+        {sv, Map.put(windows, state.split, updated_split)}
+      else
+        {nil, windows}
+      end
+
     activity_refs =
-      state.windows
+      windows
       |> Map.values()
       |> Enum.filter(fn w -> w.refnum != state.active and w.refnum != state.split and w.activity != :none end)
       |> Enum.map(& &1.refnum)
       |> Enum.sort()
 
     snap = %{
-      active: to_view(active_win),
-      split: if(split_win, do: to_view(split_win), else: nil),
-      window_count: map_size(state.windows),
-      refnums: state.windows |> Map.keys() |> Enum.sort(),
+      active: active_view,
+      split: split_view,
+      window_count: map_size(windows),
+      refnums: windows |> Map.keys() |> Enum.sort(),
       activity_refs: activity_refs
     }
 
-    {:reply, snap, state}
+    {:reply, snap, %{state | windows: windows, dirty?: false}}
   end
 
   def handle_call(:active_window, _from, state) do
@@ -180,20 +232,17 @@ defmodule Bex.Windows do
 
         state = %{state | windows: Map.put(state.windows, ref, win)}
         state = if focus?, do: activate(state, ref), else: state
-        Bus.notify_ui(:windows_changed)
-        {:reply, ref, state}
+        {:reply, ref, mark_dirty(state)}
 
       ref ->
         state = if focus?, do: activate(state, ref), else: state
-        Bus.notify_ui(:windows_changed)
-        {:reply, ref, state}
+        {:reply, ref, mark_dirty(state)}
     end
   end
 
   def handle_call({:switch_to, refnum}, _from, state) do
     if Map.has_key?(state.windows, refnum) do
-      state = activate(state, refnum)
-      Bus.notify_ui(:windows_changed)
+      state = activate(state, refnum) |> mark_dirty()
       {:reply, :ok, state}
     else
       {:reply, {:error, :no_such_window}, state}
@@ -204,8 +253,7 @@ defmodule Bex.Windows do
     refs = state.windows |> Map.keys() |> Enum.sort()
     idx = Enum.find_index(refs, &(&1 == state.active)) || 0
     next_ref = Enum.at(refs, rem(idx + 1, length(refs)))
-    state = activate(state, next_ref)
-    Bus.notify_ui(:windows_changed)
+    state = activate(state, next_ref) |> mark_dirty()
     {:reply, next_ref, state}
   end
 
@@ -213,8 +261,7 @@ defmodule Bex.Windows do
     refs = state.windows |> Map.keys() |> Enum.sort()
     idx = Enum.find_index(refs, &(&1 == state.active)) || 0
     prev_ref = Enum.at(refs, rem(idx - 1 + length(refs), length(refs)))
-    state = activate(state, prev_ref)
-    Bus.notify_ui(:windows_changed)
+    state = activate(state, prev_ref) |> mark_dirty()
     {:reply, prev_ref, state}
   end
 
@@ -232,8 +279,7 @@ defmodule Bex.Windows do
       target: target
     }
 
-    state = %{state | windows: Map.put(state.windows, ref, win)} |> activate(ref)
-    Bus.notify_ui(:windows_changed)
+    state = %{state | windows: Map.put(state.windows, ref, win)} |> activate(ref) |> mark_dirty()
     {:reply, ref, state}
   end
 
@@ -251,8 +297,7 @@ defmodule Bex.Windows do
         windows = Map.delete(state.windows, ref)
         split = if state.split == ref, do: nil, else: state.split
         active = if state.active == ref, do: 1, else: state.active
-        state = %{state | windows: windows, active: active, split: split}
-        Bus.notify_ui(:windows_changed)
+        state = %{state | windows: windows, active: active, split: split} |> mark_dirty()
         {:reply, :ok, state}
     end
   end
@@ -260,14 +305,10 @@ defmodule Bex.Windows do
   def handle_call({:toggle_split, ref_opt}, _from, state) do
     cond do
       is_integer(ref_opt) and Map.has_key?(state.windows, ref_opt) and ref_opt != state.active ->
-        state = %{state | split: ref_opt}
-        Bus.notify_ui(:windows_changed)
-        {:reply, {:ok, ref_opt}, state}
+        {:reply, {:ok, ref_opt}, mark_dirty(%{state | split: ref_opt})}
 
       state.split != nil and ref_opt == nil ->
-        state = %{state | split: nil}
-        Bus.notify_ui(:windows_changed)
-        {:reply, {:ok, nil}, state}
+        {:reply, {:ok, nil}, mark_dirty(%{state | split: nil})}
 
       true ->
         other =
@@ -277,9 +318,7 @@ defmodule Bex.Windows do
           |> Enum.find(&(&1 != state.active))
 
         if other do
-          state = %{state | split: other}
-          Bus.notify_ui(:windows_changed)
-          {:reply, {:ok, other}, state}
+          {:reply, {:ok, other}, mark_dirty(%{state | split: other})}
         else
           {:reply, {:error, :need_two_windows}, state}
         end
@@ -287,25 +326,25 @@ defmodule Bex.Windows do
   end
 
   def handle_call(:unsplit, _from, state) do
-    state = %{state | split: nil}
-    Bus.notify_ui(:windows_changed)
-    {:reply, :ok, state}
+    {:reply, :ok, mark_dirty(%{state | split: nil})}
+  end
+
+  def handle_call(:invalidate_styles, _from, state) do
+    {:reply, :ok, %{state | theme_version: state.theme_version + 1}}
   end
 
   def handle_call(:clear_active, _from, state) do
     windows =
       Map.update!(state.windows, state.active, fn w ->
-        %{w | lines: :queue.new(), line_count: 0, scroll_offset: 0}
+        %{w | entries: %{}, head: 0, tail: 0, line_count: 0, scroll_offset: 0}
       end)
 
-    Bus.notify_ui(:windows_changed)
-    {:reply, :ok, %{state | windows: windows}}
+    {:reply, :ok, mark_dirty(%{state | windows: windows})}
   end
 
   def handle_call({:rename_active, name}, _from, state) do
     windows = Map.update!(state.windows, state.active, fn w -> %{w | name: name} end)
-    Bus.notify_ui(:windows_changed)
-    {:reply, :ok, %{state | windows: windows}}
+    {:reply, :ok, mark_dirty(%{state | windows: windows})}
   end
 
   def handle_call({:bind_active, transport_id, target}, _from, state) do
@@ -314,28 +353,21 @@ defmodule Bex.Windows do
         %{w | transport_id: transport_id, target: target, name: target || w.name}
       end)
 
-    Bus.notify_ui(:windows_changed)
-    {:reply, :ok, %{state | windows: windows}}
+    {:reply, :ok, mark_dirty(%{state | windows: windows})}
   end
 
   @impl true
   def handle_cast({:append_ref, refnum, markup}, state) do
     target_ref = if Map.has_key?(state.windows, refnum), do: refnum, else: 1
-    state = push_line(state, target_ref, markup)
-    Bus.notify_ui(:windows_changed)
-    {:noreply, state}
+    {:noreply, state |> push_line(target_ref, markup) |> mark_dirty()}
   end
 
   def handle_cast({:append_active, markup}, state) do
-    state = push_line(state, state.active, markup)
-    Bus.notify_ui(:windows_changed)
-    {:noreply, state}
+    {:noreply, state |> push_line(state.active, markup) |> mark_dirty()}
   end
 
   def handle_cast({:append_target, _transport_id, nil, markup}, state) do
-    state = push_line(state, 1, markup)
-    Bus.notify_ui(:windows_changed)
-    {:noreply, state}
+    {:noreply, state |> push_line(1, markup) |> mark_dirty()}
   end
 
   def handle_cast({:append_target, transport_id, target, markup}, state) do
@@ -350,9 +382,7 @@ defmodule Bex.Windows do
           {r, state}
       end
 
-    state = push_line(state, ref, markup)
-    Bus.notify_ui(:windows_changed)
-    {:noreply, state}
+    {:noreply, state |> push_line(ref, markup) |> mark_dirty()}
   end
 
   def handle_cast({:set_topic, transport_id, target, topic}, state) do
@@ -362,8 +392,7 @@ defmodule Bex.Windows do
 
       ref ->
         windows = Map.update!(state.windows, ref, fn w -> %{w | topic: topic} end)
-        Bus.notify_ui(:windows_changed)
-        {:noreply, %{state | windows: windows}}
+        {:noreply, mark_dirty(%{state | windows: windows})}
     end
   end
 
@@ -374,8 +403,7 @@ defmodule Bex.Windows do
 
       ref ->
         windows = Map.update!(state.windows, ref, fn w -> %{w | nicks: Enum.uniq(nicks)} end)
-        Bus.notify_ui(:windows_changed)
-        {:noreply, %{state | windows: windows}}
+        {:noreply, mark_dirty(%{state | windows: windows})}
     end
   end
 
@@ -390,8 +418,7 @@ defmodule Bex.Windows do
             if nick in w.nicks, do: w, else: %{w | nicks: w.nicks ++ [nick]}
           end)
 
-        Bus.notify_ui(:windows_changed)
-        {:noreply, %{state | windows: windows}}
+        {:noreply, mark_dirty(%{state | windows: windows})}
     end
   end
 
@@ -408,8 +435,7 @@ defmodule Bex.Windows do
             %{w | nicks: Enum.reject(w.nicks, fn n -> strip_nick_prefix(n) == clean end)}
           end)
 
-        Bus.notify_ui(:windows_changed)
-        {:noreply, %{state | windows: windows}}
+        {:noreply, mark_dirty(%{state | windows: windows})}
     end
   end
 
@@ -422,32 +448,48 @@ defmodule Bex.Windows do
         %{w | scroll_offset: clamped}
       end)
 
-    Bus.notify_ui(:windows_changed)
-    {:noreply, %{state | windows: windows}}
+    {:noreply, mark_dirty(%{state | windows: windows})}
   end
 
   def handle_cast(:scroll_bottom, state) do
     windows = Map.update!(state.windows, state.active, fn w -> %{w | scroll_offset: 0} end)
-    Bus.notify_ui(:windows_changed)
-    {:noreply, %{state | windows: windows}}
+    {:noreply, mark_dirty(%{state | windows: windows})}
   end
 
   # --- Helpers ---
 
+  defp mark_dirty(%{dirty?: true} = state), do: state
+
+  defp mark_dirty(%{dirty?: false} = state) do
+    Bus.notify_ui(:windows_changed)
+    %{state | dirty?: true}
+  end
+
   defp push_line(state, ref, markup) do
+    line = Format.to_line(markup)
+    char_len = line_char_len(line)
+    entry = {markup, line, char_len, state.theme_version}
+
     windows =
       Map.update!(state.windows, ref, fn w ->
-        q = :queue.in(markup, w.lines)
+        entries = Map.put(w.entries, w.tail, entry)
+        new_tail = w.tail + 1
 
-        {q, count} =
+        {entries, new_head, count, dropped?} =
           if w.line_count >= @max_scrollback do
-            {_, q2} = :queue.out(q)
-            {q2, @max_scrollback}
+            {Map.delete(entries, w.head), w.head + 1, @max_scrollback, true}
           else
-            {q, w.line_count + 1}
+            {entries, w.head, w.line_count + 1, false}
           end
 
-        scroll_offset = if w.scroll_offset > 0, do: min(w.scroll_offset + 1, count), else: 0
+        # When scrolled up, pin viewport to the same historical lines unless
+        # the ring evicted the oldest entry (in which case cap at max_off).
+        scroll_offset =
+          cond do
+            w.scroll_offset == 0 -> 0
+            dropped? -> min(w.scroll_offset, max(0, count - 1))
+            true -> min(w.scroll_offset + 1, max(0, count - 1))
+          end
 
         activity =
           if ref == state.active or ref == state.split do
@@ -456,7 +498,15 @@ defmodule Bex.Windows do
             :activity
           end
 
-        %{w | lines: q, line_count: count, scroll_offset: scroll_offset, activity: activity}
+        %{
+          w
+          | entries: entries,
+            head: new_head,
+            tail: new_tail,
+            line_count: count,
+            scroll_offset: scroll_offset,
+            activity: activity
+        }
       end)
 
     %{state | windows: windows}
@@ -487,8 +537,18 @@ defmodule Bex.Windows do
 
   defp strip_nick_prefix(nick), do: Regex.replace(~r/^[@+%&~]+/, nick, "")
 
-  defp to_view(%Window{} = w) do
-    %{
+  # O(terminal rows): extracts only the visible window slice at scroll_offset
+  # directly by integer index, lazily re-formatting only if theme_version changed.
+  defp to_view(%Window{} = w, height, width, theme_version) do
+    {visible_lines, updated_entries} =
+      if w.line_count == 0 do
+        {[Line.new([Span.new("")])], w.entries}
+      else
+        end_idx = max(w.head, w.tail - 1 - w.scroll_offset)
+        collect_visible(w.entries, w.head, end_idx, height, width, theme_version, [], 0)
+      end
+
+    view = %{
       refnum: w.refnum,
       name: w.name,
       transport_id: w.transport_id,
@@ -498,7 +558,42 @@ defmodule Bex.Windows do
       line_count: w.line_count,
       scroll_offset: w.scroll_offset,
       activity: w.activity,
-      lines: w.lines |> :queue.to_list() |> Enum.map(&Format.to_line/1)
+      lines: visible_lines
     }
+
+    {view, %{w | entries: updated_entries}}
+  end
+
+  defp collect_visible(entries, head, idx, _height, _width, _ver, acc, _used) when idx < head do
+    {if(acc == [], do: [Line.new([Span.new("")])], else: acc), entries}
+  end
+
+  defp collect_visible(entries, head, idx, height, width, theme_version, acc, used) do
+    case Map.fetch(entries, idx) do
+      {:ok, {markup, cached_line, cached_len, ver}} ->
+        {line, char_len, entries} =
+          if ver == theme_version do
+            {cached_line, cached_len, entries}
+          else
+            fresh = Format.to_line(markup)
+            fresh_len = line_char_len(fresh)
+            {fresh, fresh_len, Map.put(entries, idx, {markup, fresh, fresh_len, theme_version})}
+          end
+
+        rows = max(1, div(max(0, char_len - 1), width) + 1)
+
+        if used + rows > height and acc != [] do
+          {acc, entries}
+        else
+          collect_visible(entries, head, idx - 1, height, width, theme_version, [line | acc], used + rows)
+        end
+
+      :error ->
+        collect_visible(entries, head, idx - 1, height, width, theme_version, acc, used)
+    end
+  end
+
+  defp line_char_len(%Line{spans: spans}) do
+    Enum.reduce(spans, 0, fn %Span{content: c}, acc -> acc + String.length(c) end)
   end
 end

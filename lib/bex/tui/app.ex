@@ -10,6 +10,10 @@ defmodule Bex.TUI.App do
       Status:    BitchX status bar ([Win] [nick] [target] [server] [Act: ...])
       Status+1:  Light separator (─)
       Bottom:    Custom grapheme-safe BitchX input band (2 rows)
+
+  Coalesces background `:windows_changed` notifications onto a 33ms (~30fps)
+  pull timer while keeping direct keyboard input immediate, and requests
+  strictly viewport-sized snapshots from `Bex.Windows`.
   """
 
   use ExRatatui.App
@@ -28,9 +32,15 @@ defmodule Bex.TUI.App do
   alias Bex.TUI.Input
   alias Bex.Windows
 
+  @chrome_rows 8
+  @refresh_ms 33
+
   defstruct input: Input.new(),
             snapshot: nil,
             clock: "00:00:00",
+            frame_w: 100,
+            frame_h: 30,
+            refresh_pending?: false,
             stop_vm?: false
 
   @impl true
@@ -38,19 +48,51 @@ defmodule Bex.TUI.App do
     Bus.subscribe(:ui)
     Process.send_after(self(), :clock_tick, 1_000)
 
+    {w, h} =
+      case Keyword.get(opts, :test_mode) do
+        {tw, th} -> {tw, th}
+        _ -> {100, 30}
+      end
+
     state = %__MODULE__{
       input: Input.new(),
-      snapshot: Windows.snapshot(),
+      frame_w: w,
+      frame_h: h,
       clock: now_clock(),
       stop_vm?: Keyword.get(opts, :stop_vm?, false)
     }
 
-    {:ok, state}
+    {:ok, pull_snapshot(state)}
   end
 
   @impl true
-  def handle_info({:bex_bus, :ui, _msg}, state) do
-    {:noreply, %{state | snapshot: Windows.snapshot()}}
+  def handle_info({:bex_bus, :ui, :windows_changed}, %{refresh_pending?: true} = state) do
+    {:noreply, state, render?: false}
+  end
+
+  def handle_info({:bex_bus, :ui, :windows_changed}, %{refresh_pending?: false} = state) do
+    Process.send_after(self(), :refresh_snapshot, @refresh_ms)
+    {:noreply, %{state | refresh_pending?: true}, render?: false}
+  end
+
+  def handle_info(:refresh_snapshot, state) do
+    {:noreply, pull_snapshot(%{state | refresh_pending?: false})}
+  end
+
+  def handle_info({:bex_bus, :ui, :theme_changed}, state) do
+    {:noreply, pull_snapshot(%{state | refresh_pending?: false})}
+  end
+
+  def handle_info({:bex_bus, :ui, {:theme_changed, _name}}, state) do
+    {:noreply, pull_snapshot(%{state | refresh_pending?: false})}
+  end
+
+  def handle_info({:sync_frame_size, w, h}, state) do
+    if state.frame_w == w and state.frame_h == h do
+      {:noreply, state, render?: false}
+    else
+      {:noreply, pull_snapshot(%{state | frame_w: w, frame_h: h})}
+    end
   end
 
   def handle_info(:clock_tick, state) do
@@ -58,7 +100,7 @@ defmodule Bex.TUI.App do
     {:noreply, %{state | clock: now_clock()}}
   end
 
-  def handle_info(_other, state), do: {:noreply, state}
+  def handle_info(_other, state), do: {:noreply, state, render?: false}
 
   @impl true
   def handle_event(%Event.Key{kind: kind}, state) when kind not in ["press", "repeat", nil] do
@@ -80,7 +122,7 @@ defmodule Bex.TUI.App do
       when digit in ~w(1 2 3 4 5 6 7 8 9) and is_list(mods) do
     if "alt" in mods do
       Windows.switch_to(String.to_integer(digit))
-      {:noreply, %{state | snapshot: Windows.snapshot()}}
+      {:noreply, pull_snapshot(state)}
     else
       {:noreply, %{state | input: Input.insert(state.input, digit)}}
     end
@@ -90,7 +132,7 @@ defmodule Bex.TUI.App do
   def handle_event(%Event.Key{code: "x", modifiers: mods}, state) when is_list(mods) do
     if "ctrl" in mods do
       Windows.next_window()
-      {:noreply, %{state | snapshot: Windows.snapshot()}}
+      {:noreply, pull_snapshot(state)}
     else
       {:noreply, %{state | input: Input.insert(state.input, "x")}}
     end
@@ -100,7 +142,7 @@ defmodule Bex.TUI.App do
   def handle_event(%Event.Key{code: "left", modifiers: mods}, state) do
     if "alt" in mods do
       Windows.prev_window()
-      {:noreply, %{state | snapshot: Windows.snapshot()}}
+      {:noreply, pull_snapshot(state)}
     else
       {:noreply, %{state | input: Input.move_left(state.input)}}
     end
@@ -109,7 +151,7 @@ defmodule Bex.TUI.App do
   def handle_event(%Event.Key{code: "right", modifiers: mods}, state) do
     if "alt" in mods do
       Windows.next_window()
-      {:noreply, %{state | snapshot: Windows.snapshot()}}
+      {:noreply, pull_snapshot(state)}
     else
       {:noreply, %{state | input: Input.move_right(state.input)}}
     end
@@ -118,22 +160,22 @@ defmodule Bex.TUI.App do
   # Scrollback
   def handle_event(%Event.Key{code: "page_up"}, state) do
     Windows.scroll(10)
-    {:noreply, %{state | snapshot: Windows.snapshot()}}
+    {:noreply, pull_snapshot(state)}
   end
 
   def handle_event(%Event.Key{code: "page_down"}, state) do
     Windows.scroll(-10)
-    {:noreply, %{state | snapshot: Windows.snapshot()}}
+    {:noreply, pull_snapshot(state)}
   end
 
   def handle_event(%Event.Mouse{kind: "scroll_up"}, state) do
     Windows.scroll(3)
-    {:noreply, %{state | snapshot: Windows.snapshot()}}
+    {:noreply, pull_snapshot(state)}
   end
 
   def handle_event(%Event.Mouse{kind: "scroll_down"}, state) do
     Windows.scroll(-3)
-    {:noreply, %{state | snapshot: Windows.snapshot()}}
+    {:noreply, pull_snapshot(state)}
   end
 
   # Submit input
@@ -143,7 +185,7 @@ defmodule Bex.TUI.App do
 
     case Commands.execute_input(line) do
       :quit -> {:stop, %{state | input: next_input}}
-      :ok -> {:noreply, %{state | input: next_input, snapshot: Windows.snapshot()}}
+      :ok -> {:noreply, pull_snapshot(%{state | input: next_input})}
     end
   end
 
@@ -181,7 +223,7 @@ defmodule Bex.TUI.App do
         {:noreply, %{state | input: Input.kill_prev_word(state.input)}}
 
       "ctrl" in mods and code == "l" ->
-        {:noreply, %{state | snapshot: Windows.snapshot()}}
+        {:noreply, pull_snapshot(state)}
 
       "ctrl" in mods or "alt" in mods ->
         {:noreply, state, render?: false}
@@ -194,8 +236,9 @@ defmodule Bex.TUI.App do
     end
   end
 
-  def handle_event(%Event.Resize{}, state) do
-    {:noreply, state}
+  def handle_event(%Event.Resize{width: w, height: h}, state) do
+    state = %{state | frame_w: max(1, w), frame_h: max(1, h)}
+    {:noreply, pull_snapshot(state)}
   end
 
   def handle_event(_other, state) do
@@ -215,8 +258,19 @@ defmodule Bex.TUI.App do
 
   @impl true
   def render(state, frame) do
-    snap = state.snapshot || Windows.snapshot()
-    area = %Rect{x: 0, y: 0, width: max(1, frame.width), height: max(1, frame.height)}
+    w = max(1, frame.width)
+    h = max(1, frame.height)
+    chat_h = max(1, h - @chrome_rows)
+
+    snap =
+      if state.snapshot != nil and state.frame_w == w and state.frame_h == h do
+        state.snapshot
+      else
+        send(self(), {:sync_frame_size, w, h})
+        Windows.snapshot(chat_h, w)
+      end
+
+    area = %Rect{x: 0, y: 0, width: w, height: h}
 
     bg = Store.role_color("COLOR_BACKGROUND") || {:rgb, 12, 15, 18}
     bar_bg = Store.role_color("COLOR_BAR_BG") || {:rgb, 26, 54, 93}
@@ -281,11 +335,11 @@ defmodule Bex.TUI.App do
       style: %Style{fg: heavy_fg, bg: bg}
     }
 
-    # 4. Chat viewport(s)
+    # 4. Chat viewport(s) — lines are already viewport-sized from Bex.Windows.snapshot/2
     chat_widgets =
       case snap.split do
         nil ->
-          [render_chat_pane(active, chat_r, text_fg, bg, accent_fg)]
+          [render_chat_pane(active, chat_r, text_fg, bg)]
 
         split_win ->
           [top_r, div_r, bot_r] =
@@ -300,9 +354,9 @@ defmodule Bex.TUI.App do
           }
 
           [
-            render_chat_pane(split_win, top_r, text_fg, bg, accent_fg),
+            render_chat_pane(split_win, top_r, text_fg, bg),
             {divider, div_r},
-            render_chat_pane(active, bot_r, text_fg, bg, accent_fg)
+            render_chat_pane(active, bot_r, text_fg, bg)
           ]
       end
 
@@ -366,46 +420,19 @@ defmodule Bex.TUI.App do
       ]
   end
 
-  defp render_chat_pane(win, %Rect{height: h, width: w} = rect, text_fg, bg, _accent_fg) do
-    visible_lines = slice_bottom(win.lines, max(1, h), win.scroll_offset, max(1, w))
+  defp pull_snapshot(state) do
+    chat_h = max(1, state.frame_h - @chrome_rows)
+    %{state | snapshot: Windows.snapshot(chat_h, state.frame_w)}
+  end
 
+  defp render_chat_pane(win, %Rect{} = rect, text_fg, bg) do
     widget = %Paragraph{
-      text: visible_lines,
+      text: win.lines,
       style: %Style{fg: text_fg, bg: bg},
       wrap: true
     }
 
     {widget, rect}
-  end
-
-  # Keeps the newest lines pinned at the bottom like ircII/BitchX while
-  # accounting for estimated soft-wraps so the bottom line stays in view.
-  defp slice_bottom([], _height, _offset, _width), do: [Line.new([Span.new("")])]
-
-  defp slice_bottom(lines, height, offset, width) do
-    total = length(lines)
-    end_idx = max(1, total - offset)
-    prefix = Enum.take(lines, end_idx)
-
-    {kept, _rows} =
-      prefix
-      |> Enum.reverse()
-      |> Enum.reduce_while({[], 0}, fn line, {acc, used} ->
-        len = line_char_len(line)
-        rows = max(1, div(max(0, len - 1), max(1, width)) + 1)
-
-        if used + rows > height and acc != [] do
-          {:halt, {acc, used}}
-        else
-          {:cont, {[line | acc], used + rows}}
-        end
-      end)
-
-    kept
-  end
-
-  defp line_char_len(%Line{spans: spans}) do
-    Enum.reduce(spans, 0, fn %Span{content: c}, acc -> acc + String.length(c) end)
   end
 
   defp transport_info(transport_id) do

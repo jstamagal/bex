@@ -131,6 +131,7 @@ defmodule Bex.Store do
       load_defaults()
       load_fset_file(path)
       set_var("THEME", clean)
+      if Process.whereis(Bex.Windows), do: Bex.Windows.invalidate_styles()
       Bex.Bus.notify_ui({:theme_changed, clean})
       :ok
     else

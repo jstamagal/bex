@@ -356,6 +356,7 @@ defmodule Bex.Commands do
     case String.split(rest, ~r/\s+/, parts: 2) do
       [name, val] ->
         Store.put_fset(name, val)
+        if Process.whereis(Bex.Windows), do: Bex.Windows.invalidate_styles()
         Bex.Bus.notify_ui(:theme_changed)
         sys_msg("FSET %K11#{String.upcase(name)}%K => #{val}")
 
