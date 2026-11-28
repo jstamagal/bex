@@ -55,11 +55,14 @@ defmodule Bex.Transport.Loopback do
   @impl Bex.Transport
   def disconnect(pid, reason \\ "Leaving"), do: GenServer.cast(pid, {:disconnect, reason})
 
-  def start_demo(pid, count \\ 20), do: GenServer.call(pid, {:start_demo, count})
+  def start_demo(pid, count \\ 20, speed \\ :normal), do: GenServer.call(pid, {:start_demo, count, speed})
   def stop_demo(pid), do: GenServer.call(pid, :stop_demo)
 
   @impl true
   def init(opts) do
+    # Demo agents are linked; /demo stop kills them, and that must not kill the bus.
+    Process.flag(:trap_exit, true)
+
     state = %__MODULE__{
       id: Keyword.fetch!(opts, :id),
       nick: Keyword.get(opts, :nick, "sERFR97")
@@ -230,15 +233,17 @@ defmodule Bex.Transport.Loopback do
     {:reply, :ok, state}
   end
 
-  def handle_call({:start_demo, count}, _from, state) do
+  def handle_call({:start_demo, count}, from, state), do: handle_call({:start_demo, count, :normal}, from, state)
+
+  def handle_call({:start_demo, count, speed}, _from, state) do
     Enum.each(state.demo_pids, &Process.exit(&1, :kill))
-    n = max(1, min(count, 100))
+    n = max(1, min(count, 500))
     id = state.id
 
     pids =
       for i <- 1..n do
         nick = "agent#{String.pad_leading(Integer.to_string(i), 2, "0")}"
-        spawn_link(fn -> demo_agent_loop(id, nick, "#thedraw", 1) end)
+        spawn_link(fn -> demo_agent_loop(id, nick, "#thedraw", 1, speed) end)
       end
 
     Bus.emit_event(
@@ -247,7 +252,7 @@ defmodule Bex.Transport.Loopback do
         protocol: :loopback,
         type: :system,
         target: "#thedraw",
-        text: "Spawned #{n} concurrent BEAM demo agents on #thedraw — type freely! (/demo stop to halt)"
+        text: "Spawned #{n} concurrent BEAM demo agents (#{speed}) on #thedraw — type freely! (/demo stop to halt)"
       )
     )
 
@@ -278,13 +283,21 @@ defmodule Bex.Transport.Loopback do
   end
 
   @impl true
+  def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
   def terminate(_reason, state) do
     Enum.each(state.demo_pids, &Process.exit(&1, :kill))
     :ok
   end
 
-  defp demo_agent_loop(transport_id, nick, channel, seq) do
-    Process.sleep(Enum.random(120..550))
+  defp demo_agent_loop(transport_id, nick, channel, seq, speed) do
+    case speed do
+      :insane -> Process.sleep(Enum.random(0..5))
+      :fast -> Process.sleep(Enum.random(5..60))
+      _ -> Process.sleep(Enum.random(120..550))
+    end
 
     verbs = [
       "tool_call fs/read_text_file lib/bex/format.ex",
@@ -306,6 +319,6 @@ defmodule Bex.Transport.Loopback do
       )
     )
 
-    demo_agent_loop(transport_id, nick, channel, seq + 1)
+    demo_agent_loop(transport_id, nick, channel, seq + 1, speed)
   end
 end

@@ -26,6 +26,7 @@ defmodule Bex.Store do
     create_table(@aliases_table, :set)
     create_table(@vars_table, :set)
     create_table(@nicks_table, :set)
+    :persistent_term.put({Bex, :stats}, :counters.new(2, [:write_concurrency]))
 
     load_defaults()
     load_theme("bx")
@@ -40,6 +41,24 @@ defmodule Bex.Store do
   end
 
   # --- FSET & Palette ---
+
+  @doc "Bump a stats counter: `:frames` (TUI renders) or `:lines` (lines appended to windows)."
+  def bump(which) do
+    case :persistent_term.get({Bex, :stats}, nil) do
+      nil -> :ok
+      ref -> :counters.add(ref, stat_idx(which), 1)
+    end
+  end
+
+  def stats do
+    case :persistent_term.get({Bex, :stats}, nil) do
+      nil -> %{frames: 0, lines: 0}
+      ref -> %{frames: :counters.get(ref, 1), lines: :counters.get(ref, 2)}
+    end
+  end
+
+  defp stat_idx(:frames), do: 1
+  defp stat_idx(:lines), do: 2
 
   @spec put_fset(String.t(), String.t()) :: :ok
   def put_fset(name, value) when is_binary(name) and is_binary(value) do

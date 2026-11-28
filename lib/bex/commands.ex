@@ -17,9 +17,13 @@ defmodule Bex.Commands do
   alias Bex.Windows
 
   @known_commands ~w(
-    server acp cancel disconnect join part msg me nick topic names who raw quote
-    window win fset theme on hooks off alias set echo load demo servers help quit
+    server acp cancel disconnect join part msg notice query me say nick topic names who raw quote
+    window win wc lastlog clear fset theme on hooks off alias set echo load demo stats servers
+    version help quit j leave w exit connect
   )
+
+  # ircII/bxi short forms.
+  @cmd_aliases %{"j" => "join", "leave" => "part", "w" => "window", "exit" => "quit", "connect" => "server"}
 
   def known_commands, do: @known_commands
 
@@ -85,14 +89,14 @@ defmodule Bex.Commands do
         :ok
 
       :error ->
-        dispatch_cmd(cmd, rest)
+        dispatch_cmd(Map.get(@cmd_aliases, cmd, cmd), rest)
     end
   end
 
   # --- Built-in Commands ---
 
   defp dispatch_cmd("quit", reason) do
-    msg = if reason == "", do: "Bex 0.1.0 (Elixir/ExRatatui)", else: reason
+    msg = if reason == "", do: "Bex #{version()} (Elixir/ExRatatui)", else: reason
 
     for {id, _mod, _pid} <- Transport.list() do
       Transport.stop(id, msg)
@@ -103,23 +107,28 @@ defmodule Bex.Commands do
 
   defp dispatch_cmd("help", _rest) do
     lines = [
-      "%B%K11Bex 0.1.0%K%B — Modular Elixir/OTP + ExRatatui BitchX Cockpit",
-      "  %K09/server host [+port] [nick]%K   Connect IRC (+port = TLS, e.g. /server irc.libera.chat +6697)",
+      "%B%K11Bex #{version()}%K%B — Modular Elixir/OTP + ExRatatui BitchX Cockpit",
+      "  %K09/server host [+port|port] [nick]%K Connect IRC (default +6697 TLS; /set SASL_USER SASL_PASS TLS_VERIFY)",
       "  %K09/acp [command...]%K            Start an ACP agent (default $BEX_ACP, else js --acp)",
       "  %K09/cancel%K                       Stop the agent's turn in this window",
       "  %K09/disconnect [id]%K              Disconnect active or named transport",
       "  %K09/servers%K                      List active transports",
-      "  %K09/join #chan%K  |  %K09/part [msg]%K  Join or leave channel",
-      "  %K09/msg target text%K | %K09/me text%K  Message or CTCP ACTION",
+      "  %K09/join #chan%K (/j) | %K09/part [msg]%K (/leave)  Join or leave channel",
+      "  %K09/msg target text%K | %K09/notice target text%K | %K09/me text%K",
+      "  %K09/query nick%K                   Open a window for nick",
+      "  %K09/say text%K                     Send text to the window even if it starts with /",
       "  %K09/nick newnick%K | %K09/topic [t]%K  Change nick or topic",
-      "  %K09/who%K | %K09/names%K | %K09/raw ...%K  Inspect members or send raw IRC",
-      "  %K09/window new|kill|split|unsplit|next|prev|clear|<n>%K  Manage ircII windows",
-      "  %K09/theme [bitchx|bx|paper|porcelain|splash3]%K  Switch 24-bit theme",
+      "  %K09/who%K | %K09/names%K | %K09/raw ...%K  Inspect members or send raw IRC (/quote; unknown /CMD goes raw on IRC)",
+      "  %K09/window new|kill|split|unsplit|next|prev|clear|<n>%K (/w)  Manage windows; %K09/wc%K closes",
+      "  %K09/lastlog [text]%K               Replay this window's lines containing text",
+      "  %K09/clear%K                        Clear this window",
+      "  %K09/theme [name]%K                 List or switch 24-bit theme",
       "  %K09/fset [NAME [value]]%K          View/edit FSET & PALETTE_00..98 (%K4*%K%K0*%K%K12*%K)",
       "  %K09/on [serial] [^]event \"glob\" { cmd }%K  Hook an event (^ hides default; public msg join ... any)",
       "  %K09/hooks%K | %K09/off id%K               List hooks | remove one",
       "  %K09/alias name { cmd }%K           Define slash alias with $0/$1-/$*",
-      "  %K09/demo start [20] | stop%K       Stress-test TUI with N concurrent BEAM agents",
+      "  %K09/demo [n] [fast|insane] | stop%K  Flood the local bus with n BEAM agents",
+      "  %K09/stats%K | %K09/version%K            Frames/lines/memory | versions",
       "  %K14Keys:%K Alt+1..9 jump win | Ctrl+X next win | PgUp/PgDn scroll | Tab complete | Ctrl+C quit"
     ]
 
@@ -300,6 +309,65 @@ defmodule Bex.Commands do
 
   defp dispatch_cmd("me", "") do
     sys_msg("Usage: /me <action>")
+  end
+
+  defp dispatch_cmd("say", ""), do: sys_msg("Usage: /say <text>")
+  defp dispatch_cmd("say", text), do: send_to_active(text)
+
+  defp dispatch_cmd("notice", rest) do
+    win = Windows.active_window()
+
+    with [target, text] <- String.split(rest, ~r/\s+/, parts: 2),
+         {:ok, {mod, _pid}} <- Transport.lookup(win.transport_id) do
+      if function_exported?(mod, :send_notice, 3) do
+        Transport.dispatch(win.transport_id, :send_notice, [target, text])
+        :ok
+      else
+        sys_err("/notice needs an IRC window.")
+      end
+    else
+      :error -> sys_err("No transport in this window.")
+      _ -> sys_msg("Usage: /notice <target> <text>")
+    end
+  end
+
+  defp dispatch_cmd("query", ""), do: sys_msg("Usage: /query <nick>")
+
+  defp dispatch_cmd("query", rest) do
+    win = Windows.active_window()
+    nick = rest |> String.split(~r/\s+/) |> List.first()
+    Windows.ensure_target(win.transport_id, nick, focus?: true)
+    :ok
+  end
+
+  defp dispatch_cmd("wc", _rest), do: handle_window_cmd("kill")
+  defp dispatch_cmd("clear", _rest), do: handle_window_cmd("clear")
+
+  defp dispatch_cmd("lastlog", text) do
+    hits = Windows.lastlog(text, 500)
+    sys_msg("lastlog #{inspect(text)}: #{length(hits)} lines")
+    Enum.each(hits, &Windows.append_active/1)
+    :ok
+  end
+
+  defp dispatch_cmd("stats", _rest) do
+    s = Store.stats()
+    mem = div(:erlang.memory(:total), 1_048_576)
+
+    agents =
+      case Transport.lookup("bus") do
+        {:ok, {mod, pid}} -> Map.get(mod.info(pid), :demo_agents, 0)
+        :error -> 0
+      end
+
+    sys_msg(
+      "frames #{s.frames}  lines #{s.lines}  windows #{length(Windows.list_windows())}  transports #{length(Transport.list())}  " <>
+        "demo agents #{agents}  processes #{:erlang.system_info(:process_count)}  #{mem} MiB"
+    )
+  end
+
+  defp dispatch_cmd("version", _rest) do
+    sys_msg("bex #{version()} on Elixir #{System.version()} / OTP #{:erlang.system_info(:otp_release)}")
   end
 
   defp dispatch_cmd("me", text) do
@@ -531,26 +599,29 @@ defmodule Bex.Commands do
     case Transport.lookup("bus") do
       {:ok, {Loopback, pid}} ->
         case String.split(rest, ~r/\s+/, trim: true) do
-          ["start"] ->
-            Loopback.start_demo(pid, 20)
-            :ok
-
-          ["start", n_str] ->
-            n =
-              case Integer.parse(n_str) do
-                {val, ""} -> val
-                _ -> 20
-              end
-
-            Loopback.start_demo(pid, n)
-            :ok
-
           ["stop"] ->
             Loopback.stop_demo(pid)
             :ok
 
-          _ ->
-            sys_msg("Usage: /demo start [count] | /demo stop")
+          args ->
+            # `/demo`, `/demo 50 fast`, and the older `/demo start [n]` all work.
+            args = if List.first(args) == "start", do: tl(args), else: args
+
+            case args do
+              [] ->
+                Loopback.start_demo(pid, 20, :normal)
+                :ok
+
+              [n_str | speed] ->
+                case Integer.parse(n_str) do
+                  {n, ""} when n in 1..500 ->
+                    Loopback.start_demo(pid, n, demo_speed(speed))
+                    :ok
+
+                  _ ->
+                    sys_msg("Usage: /demo [1-500] [fast|insane] | /demo stop")
+                end
+            end
         end
 
       _ ->
@@ -558,9 +629,25 @@ defmodule Bex.Commands do
     end
   end
 
-  defp dispatch_cmd(unknown, _rest) do
-    sys_err("Unknown command /#{unknown}. Type /help for commands.")
+  # Unknown command on an IRC window goes to the server raw, as in ircII.
+  defp dispatch_cmd(unknown, rest) do
+    win = Windows.active_window()
+
+    case Transport.lookup(win.transport_id) do
+      {:ok, {IRC, _pid}} ->
+        Transport.dispatch(win.transport_id, :raw, [String.upcase(unknown) <> if(rest == "", do: "", else: " " <> rest)])
+        :ok
+
+      _ ->
+        sys_err("Unknown command /#{unknown}. Type /help for commands.")
+    end
   end
+
+  defp demo_speed(["fast" | _]), do: :fast
+  defp demo_speed(["insane" | _]), do: :insane
+  defp demo_speed(_), do: :normal
+
+  defp version, do: :bex |> Application.spec(:vsn) |> to_string()
 
   # --- Window Subcommands ---
 

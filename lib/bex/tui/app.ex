@@ -258,6 +258,7 @@ defmodule Bex.TUI.App do
 
   @impl true
   def render(state, frame) do
+    Store.bump(:frames)
     w = max(1, frame.width)
     h = max(1, frame.height)
     chat_h = max(1, h - @chrome_rows)

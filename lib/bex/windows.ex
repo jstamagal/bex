@@ -17,6 +17,7 @@ defmodule Bex.Windows do
 
   alias Bex.Bus
   alias Bex.Format
+  alias Bex.Store
   alias ExRatatui.Text.{Line, Span}
 
   @max_scrollback 5_000
@@ -140,6 +141,9 @@ defmodule Bex.Windows do
   def scroll_bottom, do: GenServer.cast(__MODULE__, :scroll_bottom)
   def invalidate_styles, do: GenServer.call(__MODULE__, :invalidate_styles)
 
+  @doc "Markup of the active window's lines containing `text` (case-insensitive), oldest first, at most `limit`."
+  def lastlog(text, limit \\ 500), do: GenServer.call(__MODULE__, {:lastlog, text, limit})
+
   # --- GenServer Callbacks ---
 
   @impl true
@@ -213,6 +217,27 @@ defmodule Bex.Windows do
 
   def handle_call(:active_window, _from, state) do
     {:reply, Map.fetch!(state.windows, state.active), state}
+  end
+
+  def handle_call({:lastlog, text, limit}, _from, state) do
+    w = Map.fetch!(state.windows, state.active)
+    needle = String.downcase(text)
+
+    hits =
+      (w.tail - 1)..w.head//-1
+      |> Stream.flat_map(fn idx ->
+        case Map.fetch(w.entries, idx) do
+          {:ok, {markup, _line, _len, _ver}} ->
+            if needle == "" or String.contains?(String.downcase(Format.strip_codes(markup)), needle), do: [markup], else: []
+
+          :error ->
+            []
+        end
+      end)
+      |> Enum.take(limit)
+      |> Enum.reverse()
+
+    {:reply, hits, state}
   end
 
   def handle_call(:list_windows, _from, state) do
@@ -527,6 +552,7 @@ defmodule Bex.Windows do
   end
 
   defp push_line(state, ref, markup, level \\ :activity) do
+    Store.bump(:lines)
     line = Format.to_line(markup)
     char_len = line_char_len(line)
     entry = {markup, line, char_len, state.theme_version}
