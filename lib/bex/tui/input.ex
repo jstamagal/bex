@@ -67,9 +67,12 @@ defmodule Bex.TUI.Input do
   @spec backspace(t()) :: t()
   def backspace(%__MODULE__{cursor: 0} = input), do: input
 
+  # A paste or image marker right before the cursor goes as one piece, so a
+  # half-deleted marker never sends its literal text.
   def backspace(%__MODULE__{graphemes: g, cursor: c} = input) do
     {left, right} = Enum.split(g, c)
-    %{input | graphemes: Enum.drop(left, -1) ++ right, cursor: c - 1, history_idx: nil}
+    n = max(1, Bex.Pastes.trailing_marker_length(Enum.join(left)))
+    %{input | graphemes: Enum.drop(left, -n) ++ right, cursor: c - n, history_idx: nil}
   end
 
   @spec delete(t()) :: t()

@@ -57,6 +57,24 @@ defmodule Bex.Transport.ACPTest do
     assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
   end
 
+  test "paste markers expand and image markers go as image blocks; the echo keeps the markers" do
+    Bus.subscribe(:events)
+    {:ok, _pid} = Transport.start_transport(ACP, id: "fakeimg", argv: ["elixir", @fake], nick: "me", cwd: System.tmp_dir!())
+    await(&match?(%Event{transport_id: "fakeimg", type: :join, meta: %{own?: true}}, &1))
+
+    big = String.duplicate("line\n", 30)
+    marker = Bex.Pastes.for_input(big)
+    image = "[image ##{Bex.Store.keep_paste(:image, {"image/png", <<0x89, "PNG", 0::size(64)>>})}]"
+    line = "blocks #{marker} #{image}"
+
+    :ok = Transport.dispatch("fakeimg", :send_msg, ["#fake", line])
+    expected = "got #{byte_size("blocks " <> big <> " " <> image)} bytes [image:image/png:12]"
+    await(&match?(%Event{transport_id: "fakeimg", type: :privmsg, source: "fake", text: ^expected}, &1))
+    assert Enum.any?(Process.get(:seen), &match?(%Event{transport_id: "fakeimg", type: :privmsg, source: "me", text: ^line}, &1))
+
+    :ok = Transport.stop("fakeimg", "stopped")
+  end
+
   defp await(pred) do
     receive do
       {:bex_bus, :events, %Event{} = ev} ->

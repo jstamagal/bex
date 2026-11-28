@@ -36,9 +36,16 @@ ACP session, started in the directory you ran `bex` from.
   agent that offers no allow option is refused with an error line.
 - The input bar grows with what you type, up to a third of the screen, and
   scrolls so the cursor line is always visible.
-- Paste works (bracketed paste). Line breaks are kept and show as `↵`; an
-  agent gets the paste as one multi-line prompt, an IRC channel gets one
-  message per line.
+- Paste works like js. A small paste goes in as text (line breaks show as
+  `↵`). A paste over `PASTE_COLLAPSE_LINES` lines (10) or
+  `PASTE_COLLAPSE_CHARS` characters (1000) shows as `[paste #1 +40 lines]`;
+  the agent gets the full text, your own echo keeps the marker. `/set` either
+  to 0 for no limit.
+- `Ctrl+V`, or pasting while the clipboard holds a picture, reads the
+  clipboard image (`wl-paste`, else `xclip`, or `/set PASTE_IMAGE_COMMAND`)
+  and inserts `[image #1]`; the agent gets the image itself. Backspace after
+  a marker deletes the whole marker. On IRC a paste goes out one message per
+  line, markers expanded; images stay as their marker text.
 - `/cancel` stops the turn and drops the queue. `/join #other` on the agent's
   window opens a second session, `/part` closes one, `/disconnect` stops the
   agent.

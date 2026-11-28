@@ -28,6 +28,8 @@ defmodule Bex.TUI.App do
 
   alias Bex.Bus
   alias Bex.Commands
+  alias Bex.Format
+  alias Bex.Pastes
   alias Bex.Store
   alias Bex.Transport
   alias Bex.TUI.Input
@@ -98,6 +100,15 @@ defmodule Bex.TUI.App do
     else
       {:noreply, pull_snapshot(%{state | frame_w: w, frame_h: h})}
     end
+  end
+
+  def handle_info({:clipboard_image, {:ok, marker}}, state) do
+    {:noreply, %{state | input: Input.insert(state.input, marker)}}
+  end
+
+  def handle_info({:clipboard_image, {:error, line}}, state) do
+    Windows.append_active(Format.expand(Store.get_fset("ERROR"), [Format.escape(line)]))
+    {:noreply, state, render?: false}
   end
 
   def handle_info(:clock_tick, state) do
@@ -230,6 +241,10 @@ defmodule Bex.TUI.App do
       "ctrl" in mods and code == "l" ->
         {:noreply, pull_snapshot(state)}
 
+      "ctrl" in mods and code == "v" ->
+        read_clipboard_image()
+        {:noreply, state, render?: false}
+
       "ctrl" in mods or "alt" in mods ->
         {:noreply, state, render?: false}
 
@@ -241,9 +256,16 @@ defmodule Bex.TUI.App do
     end
   end
 
-  # Bracketed paste: the whole paste arrives as one event, line breaks kept.
+  # Bracketed paste: the whole paste arrives as one event. A large one becomes
+  # a `[paste #N …]` marker (Bex.Pastes). An empty paste is what a terminal
+  # sends when the clipboard holds an image, so it reads the image instead.
+  def handle_event(%Event.Paste{content: ""}, state) do
+    read_clipboard_image()
+    {:noreply, state, render?: false}
+  end
+
   def handle_event(%Event.Paste{content: text}, state) do
-    {:noreply, %{state | input: Input.paste(state.input, text)}}
+    {:noreply, %{state | input: Input.paste(state.input, Pastes.for_input(text))}}
   end
 
   def handle_event(%Event.Resize{width: w, height: h}, state) do
@@ -433,6 +455,12 @@ defmodule Bex.TUI.App do
   defp pull_snapshot(state) do
     chat_h = chat_height(state)
     %{state | snapshot: Windows.snapshot(chat_h, state.frame_w), snap_h: chat_h}
+  end
+
+  # The clipboard tool can take seconds; the answer comes back as a message.
+  defp read_clipboard_image do
+    app = self()
+    Task.start(fn -> send(app, {:clipboard_image, Pastes.read_clipboard_image()}) end)
   end
 
   defp prompt(chan_label), do: " [#{chan_label}] ❯ "

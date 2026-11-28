@@ -169,7 +169,7 @@ defmodule Bex.Transport.IRC do
 
   # A multi-line (pasted) message goes out as one PRIVMSG per non-empty line.
   def handle_call({:send_msg, target, text}, _from, state) do
-    lines = text |> String.split(["\r\n", "\n", "\r"]) |> Enum.reject(&(String.trim(&1) == ""))
+    lines = text |> Bex.Pastes.expand() |> String.split(["\r\n", "\n", "\r"]) |> Enum.reject(&(String.trim(&1) == ""))
 
     reply =
       Enum.reduce_while(lines, :ok, fn line, :ok ->

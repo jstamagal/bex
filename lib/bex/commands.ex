@@ -119,7 +119,7 @@ defmodule Bex.Commands do
       "  %K09/on [^]event \"glob\" { cmd }%K   Register event hook (^ suppresses default)",
       "  %K09/alias name { cmd }%K           Define slash alias with $0/$1-/$*",
       "  %K09/demo start [20] | stop%K       Stress-test TUI with N concurrent BEAM agents",
-      "  %K14Keys:%K Alt+1..9 jump win | Ctrl+X next win | PgUp/PgDn scroll | Tab complete | Ctrl+C quit"
+      "  %K14Keys:%K Alt+1..9 jump win | Ctrl+X next win | PgUp/PgDn scroll | Tab complete | Ctrl+V paste image | Ctrl+C quit"
     ]
 
     Enum.each(lines, &Windows.append_active/1)

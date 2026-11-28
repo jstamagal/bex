@@ -77,6 +77,7 @@ defmodule Bex.Transport.ACP do
       nick: Keyword.get(opts, :nick, System.get_env("USER", "you")),
       agent: id,
       version: nil,
+      images?: false,
       connected?: false,
       port: nil,
       buf: [],
@@ -345,7 +346,8 @@ defmodule Bex.Transport.ACP do
   defp answered(:initialize, result, st) do
     agent = get_in(result, ["agentInfo", "name"]) || st.agent
     version = get_in(result, ["agentInfo", "version"])
-    st = %{st | agent: agent, version: version, connected?: true}
+    images? = get_in(result, ["agentCapabilities", "promptCapabilities", "image"]) == true
+    st = %{st | agent: agent, version: version, images?: images?, connected?: true}
     emit(st, :connected, nil, "#{agent}#{if version, do: " " <> version, else: ""} speaks ACP v#{result["protocolVersion"]}")
     open_session(st, "#" <> agent)
   end
@@ -393,10 +395,28 @@ defmodule Bex.Transport.ACP do
 
   defp new_session(sid), do: %{sid: sid, busy: false, queue: [], text: "", thought: "", tools: %{}}
 
+  # `text` is the line as typed: `[paste #N …]` markers expand to the kept
+  # text, and each `[image #N]` it names goes along as an image block when
+  # the agent said it takes images.
   defp prompt(st, chan, text) do
     s = st.sessions[chan]
     st = put_session(st, chan, %{s | busy: true})
-    request(st, "session/prompt", %{sessionId: s.sid, prompt: [%{type: "text", text: text}]}, {:prompt, chan})
+    request(st, "session/prompt", %{sessionId: s.sid, prompt: prompt_blocks(st, chan, text)}, {:prompt, chan})
+  end
+
+  defp prompt_blocks(st, chan, text) do
+    images = Bex.Pastes.images(text)
+
+    if images != [] and not st.images? do
+      emit(st, :error, chan, "#{st.agent} takes no images; sent #{Enum.map_join(images, " ", &elem(&1, 0))} as text only")
+    end
+
+    image_blocks =
+      if st.images?,
+        do: for({_marker, mime, bytes} <- images, do: %{type: "image", mimeType: mime, data: Base.encode64(bytes)}),
+        else: []
+
+    [%{type: "text", text: Bex.Pastes.expand(text)} | image_blocks]
   end
 
   defp turn_done(st, chan) do
