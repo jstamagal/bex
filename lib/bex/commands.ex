@@ -11,12 +11,13 @@ defmodule Bex.Commands do
   alias Bex.Format
   alias Bex.Store
   alias Bex.Transport
+  alias Bex.Transport.ACP
   alias Bex.Transport.IRC
   alias Bex.Transport.Loopback
   alias Bex.Windows
 
   @known_commands ~w(
-    server disconnect join part msg me nick topic names who raw quote
+    server acp cancel disconnect join part msg me nick topic names who raw quote
     window win fset theme on alias set echo load demo servers help quit
   )
 
@@ -104,6 +105,8 @@ defmodule Bex.Commands do
     lines = [
       "%B%K11Bex 0.1.0%K%B — Modular Elixir/OTP + ExRatatui BitchX Cockpit",
       "  %K09/server host [+port] [nick]%K   Connect IRC (+port = TLS, e.g. /server irc.libera.chat +6697)",
+      "  %K09/acp [command...]%K            Start an ACP agent (default $BEX_ACP, else js --acp)",
+      "  %K09/cancel%K                       Stop the agent's turn in this window",
       "  %K09/disconnect [id]%K              Disconnect active or named transport",
       "  %K09/servers%K                      List active transports",
       "  %K09/join #chan%K  |  %K09/part [msg]%K  Join or leave channel",
@@ -192,6 +195,32 @@ defmodule Bex.Commands do
     end
 
     :ok
+  end
+
+  defp dispatch_cmd("acp", rest) do
+    cmdline = if rest == "", do: System.get_env("BEX_ACP", "js --acp"), else: rest
+
+    case OptionParser.split(cmdline) do
+      [exe | _] = argv ->
+        id = unique_transport_id(Path.basename(exe))
+
+        case Transport.start_transport(ACP, id: id, argv: argv, nick: Store.get_var("NICK", System.get_env("USER", "you"))) do
+          {:ok, _pid} -> :ok
+          {:error, reason} -> sys_err("Failed to start ACP agent #{id}: #{inspect(reason)}")
+        end
+
+      [] ->
+        sys_msg("Usage: /acp [command...]  (e.g. /acp js --acp)")
+    end
+  end
+
+  defp dispatch_cmd("cancel", _rest) do
+    win = Windows.active_window()
+
+    case Transport.lookup(win.transport_id) do
+      {:ok, {ACP, pid}} when is_binary(win.target) -> ACP.cancel(pid, win.target)
+      _ -> sys_err("/cancel works in an ACP agent's channel window.")
+    end
   end
 
   defp dispatch_cmd("disconnect", rest) do
@@ -585,6 +614,15 @@ defmodule Bex.Commands do
       _ ->
         sys_err("Unknown /window subcommand: #{str}")
     end
+  end
+
+  defp unique_transport_id(base) do
+    Stream.iterate(1, &(&1 + 1))
+    |> Stream.map(fn
+      1 -> base
+      n -> "#{base}#{n}"
+    end)
+    |> Enum.find(&(Transport.lookup(&1) == :error))
   end
 
   defp normalize_event_type(name) do

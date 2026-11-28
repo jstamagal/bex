@@ -1,6 +1,6 @@
 defmodule Bex do
   @moduledoc """
-  Bex — Modular Elixir/OTP + ExRatatui BitchX-style IRC & future ACP cockpit.
+  Bex — Modular Elixir/OTP + ExRatatui BitchX-style IRC & ACP cockpit.
   """
 
   alias Bex.Commands

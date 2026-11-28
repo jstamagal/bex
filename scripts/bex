@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="/home/ronald_rump/Projects/bex"
+export BEX_CWD="${BEX_CWD:-$PWD}"
 cd "$PROJECT_DIR"
 
 export MIX_ENV="${MIX_ENV:-prod}"

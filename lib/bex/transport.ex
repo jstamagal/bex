@@ -2,8 +2,8 @@ defmodule Bex.Transport do
   @moduledoc """
   Protocol-agnostic transport behaviour & runtime registry.
 
-  IRC is simply one module (`Bex.Transport.IRC`) implementing this contract.
-  Future transports (`Bex.Transport.ACP`, Discord/Telegram/WhatsApp bridges,
+  IRC (`Bex.Transport.IRC`) and ACP agents (`Bex.Transport.ACP`) implement
+  this contract. Future transports (Discord/Telegram/WhatsApp bridges,
   or an embedded IRC agent bus) implement the same behaviour and publish
   `%Bex.Event{}` structs onto `Bex.Bus` without touching UI or window code.
   """
