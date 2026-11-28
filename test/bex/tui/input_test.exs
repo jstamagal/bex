@@ -29,6 +29,37 @@ defmodule Bex.TUI.InputTest do
     assert Input.text(Input.history_next(recalled)) == ""
   end
 
+  defp rows_text(lines), do: Enum.map(lines, fn l -> Enum.map_join(l.spans, & &1.content) end)
+
+  test "layout wraps the prompt and text by width and reports total rows" do
+    s = %ExRatatui.Style{}
+    inp = Input.new() |> Input.insert("abcdefghij")
+    {lines, total} = Input.layout(inp, "> ", 5, 10, s, s, s)
+    # "> abcdefghij" + cursor cell = 13 cells -> 3 rows of 5
+    assert total == 3
+    assert rows_text(lines) == ["> abc", "defgh", "ij "]
+  end
+
+  test "layout keeps the cursor row on screen when the text outgrows max_rows" do
+    s = %ExRatatui.Style{}
+    inp = Input.new() |> Input.insert(String.duplicate("x", 40) <> "END")
+    {lines, total} = Input.layout(inp, "> ", 10, 2, s, s, s)
+    assert total == 5
+    assert length(lines) == 2
+    assert List.last(rows_text(lines)) =~ "END"
+
+    {top, _} = Input.layout(Input.move_home(inp), "> ", 10, 2, s, s, s)
+    assert hd(rows_text(top)) =~ "> "
+  end
+
+  test "wide graphemes take two columns and never straddle the edge" do
+    s = %ExRatatui.Style{}
+    assert Input.grapheme_width("🦍") == 2
+    assert Input.grapheme_width("a") == 1
+    {lines, _} = Input.layout(Input.new() |> Input.insert("ab🦍"), "", 3, 5, s, s, s)
+    assert rows_text(lines) == ["ab", "🦍 "]
+  end
+
   test "tab completion completes slash commands and channel nicks" do
     cmd_done =
       Input.new()

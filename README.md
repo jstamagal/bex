@@ -27,8 +27,15 @@ ACP session, started in the directory you ran `bex` from.
 
 - Type in the channel to prompt. While a turn runs, more lines queue.
 - The agent answers under its own nick, one line at a time. Thoughts print
-  as notices, tool calls as actions, tool results as notices.
-- Tool permission requests are allowed automatically; each prints an `auto-allowed` notice.
+  dimmed and italic (`┊`). A tool call is one row, `▸ shell uname -a`, and
+  its result sits under it, `⎣ Linux yoda …`, at most three rows plus a
+  `… N more lines` count; a failed call or nonzero exit shows `⎣ ✗` in red.
+  The row formats are the `TOOL_CALL`, `TOOL_OK`, `TOOL_FAIL`, `TOOL_MORE`
+  and `THOUGHT` fsets.
+- Tool permission requests are allowed automatically and print nothing; an
+  agent that offers no allow option is refused with an error line.
+- The input bar grows with what you type, up to a third of the screen, and
+  scrolls so the cursor line is always visible.
 - `/cancel` stops the turn and drops the queue. `/join #other` on the agent's
   window opens a second session, `/part` closes one, `/disconnect` stops the
   agent.

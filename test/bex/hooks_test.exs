@@ -43,4 +43,29 @@ defmodule Bex.HooksTest do
     assert Enum.any?(texts, &String.contains?(&1, "INTERCEPTED:bob"))
     refute Enum.any?(texts, &String.contains?(&1, "top secret payload"))
   end
+
+  test "ACP tool call and result render as a call row and capped result rows, text kept as written" do
+    Store.load_defaults()
+    Windows.ensure_target("acptest", "#js", focus?: true)
+    Windows.clear_active()
+
+    ev = fn type, text, meta ->
+      Hooks.dispatch(Event.new(transport_id: "acptest", protocol: :acp, type: type, source: "js", target: "#js", text: text, meta: meta))
+    end
+
+    ev.(:action, "echo $HOME 100%K4", %{acp: :tool_call, tool: "shell"})
+    ev.(:notice, "l1\nl2\nl3\nl4\nl5", %{acp: :tool_result, tool: "shell", status: "completed", exit: 0})
+    ev.(:notice, "boom", %{acp: :tool_result, tool: "shell", status: "failed", exit: 2})
+
+    Process.sleep(40)
+    texts = Enum.map(Windows.snapshot(40, 200).active.lines, fn l -> Enum.map_join(l.spans, & &1.content) end)
+
+    assert Enum.any?(texts, &String.contains?(&1, "▸ shell echo $HOME 100%K4"))
+    assert Enum.any?(texts, &String.contains?(&1, "⎣ l1"))
+    assert Enum.any?(texts, &String.contains?(&1, "l3"))
+    refute Enum.any?(texts, &String.contains?(&1, "l4"))
+    assert Enum.any?(texts, &String.contains?(&1, "… 2 more lines"))
+    assert Enum.any?(texts, &String.contains?(&1, "⎣ ✗ exit 2"))
+    assert Enum.any?(texts, &String.contains?(&1, "boom"))
+  end
 end

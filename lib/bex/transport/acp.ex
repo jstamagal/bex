@@ -284,7 +284,8 @@ defmodule Bex.Transport.ACP do
           end
 
         reply(st, id, %{outcome: outcome})
-        emit(st, :notice, chan, "auto-allowed #{title}", source: st.agent, meta: %{acp: :permission})
+        # The tool call is already on screen; say so only when it was refused.
+        if outcome.outcome == "cancelled", do: emit(st, :error, chan, "#{st.agent} asked to run #{title}; no allow option, refused")
         st
     end
   end
@@ -310,27 +311,32 @@ defmodule Bex.Transport.ACP do
 
   defp update("agent_thought_chunk", %{"content" => %{"text" => t}}, chan, st), do: stream(st, chan, :thought, t)
 
+  # One action per tool call: the tool's name in meta, a one-line summary of
+  # its input as the text ("uname -a", a path, a URL).
   defp update("tool_call", u, chan, st) do
     st = flush(st, chan)
     title = u["title"] || "a tool"
-    input = if u["rawInput"], do: " " <> preview(JSON.encode!(u["rawInput"])), else: ""
-    emit(st, :action, chan, "runs #{title}#{input}", source: st.agent, meta: %{acp: :tool_call, id: u["toolCallId"]})
+    meta = %{acp: :tool_call, id: u["toolCallId"], tool: title}
+    emit(st, :action, chan, input_summary(u["rawInput"]), source: st.agent, meta: meta)
     put_tool(st, chan, u["toolCallId"], title)
   end
 
+  # One notice per finished tool call. Text is the output with transport
+  # headers removed, newlines kept; meta carries the tool and status.
   defp update("tool_call_update", %{"status" => status} = u, chan, st) when status in ["completed", "failed"] do
     st = flush(st, chan)
     title = get_in(st.sessions, [chan, :tools, u["toolCallId"]]) || u["title"] || "tool"
 
-    out =
+    {out, exit_code} =
       u
       |> Map.get("content", [])
       |> List.wrap()
-      |> Enum.map_join(" ", &(get_in(&1, ["content", "text"]) || ""))
-      |> String.trim()
+      |> Enum.map_join("\n", &(get_in(&1, ["content", "text"]) || ""))
+      |> clean_output()
 
-    out = if out == "", do: "", else: ": " <> preview(out)
-    emit(st, :notice, chan, "#{title} #{status}#{out}", source: st.agent, meta: %{acp: :tool_result})
+    status = if status == "completed" and exit_code not in [nil, 0], do: "failed", else: status
+    meta = %{acp: :tool_result, id: u["toolCallId"], tool: title, status: status, exit: exit_code}
+    emit(st, :notice, chan, out, source: st.agent, meta: meta)
     st
   end
 
@@ -471,6 +477,46 @@ defmodule Bex.Transport.ACP do
   defp label(other), do: inspect(other)
 
   defp short(sid), do: String.slice(sid, 0, 8)
+
+  # Input keys that say what a call does, most telling first.
+  @summary_keys ~w(command cmd file_path path url query pattern target name code)
+
+  @doc false
+  def input_summary(nil), do: ""
+  def input_summary(input) when is_binary(input), do: preview(input)
+
+  def input_summary(input) when is_map(input) do
+    case Enum.find_value(@summary_keys, &summary_value(input[&1])) do
+      nil -> if map_size(input) == 0, do: "", else: preview(JSON.encode!(input))
+      value -> preview(value)
+    end
+  end
+
+  def input_summary(input), do: preview(JSON.encode!(input))
+
+  defp summary_value(v) when is_binary(v) and v != "", do: v
+  defp summary_value(v) when is_list(v) and v != [], do: Enum.map_join(v, " ", &to_string/1)
+  defp summary_value(_), do: nil
+
+  @doc false
+  # Drops js's shell header (`shell=… exit=N note=…` and `--- stdout ---`
+  # markers) and returns {output, exit code or nil}.
+  def clean_output(text) do
+    exit_code =
+      case Regex.run(~r/^exit=(-?\d+)\s*$/m, text) do
+        [_, n] -> String.to_integer(n)
+        _ -> nil
+      end
+
+    out =
+      text
+      |> String.split("\n")
+      |> Enum.reject(&Regex.match?(~r/^(?:shell|exit|note)=\S*.*$|^--- (?:stdout|stderr) ---\s*$/, &1))
+      |> Enum.join("\n")
+      |> String.trim()
+
+    {out, exit_code}
+  end
 
   defp preview(text) do
     text = String.replace(text, ~r/\s+/, " ")

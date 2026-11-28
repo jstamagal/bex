@@ -133,3 +133,10 @@ fset TOPIC %K14$Z%K $BANNER Topic for %B%K11$0%K%B: $1-
 fset SYSTEM %K14$Z%K $BANNER $0-
 fset ERROR %K14$Z%K %B%K04!!!%K%B %K04$0-%K
 fset RAW %K14$Z%K %K94[raw]%K $0-
+
+# ACP agent rows: tool call, its result (ok / failed / extra lines), thoughts
+fset TOOL_CALL %K14$Z%K   %K11▸%K %B$0%B %K15$1-%K
+fset TOOL_OK %K14$Z%K     %K09⎣%K %K14$0-%K
+fset TOOL_FAIL %K14$Z%K     %K04⎣ ✗%K %K04$0-%K
+fset TOOL_MORE %K14$Z%K       %K14$0-%K
+fset THOUGHT %K14$Z%K %K93%I┊ $1-%I%K

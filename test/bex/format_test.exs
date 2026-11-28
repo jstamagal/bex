@@ -46,6 +46,13 @@ defmodule Bex.FormatTest do
     assert Format.strip_codes(out) == "*** [#thedraw] <alice> hello world"
   end
 
+  test "text inside an argument is not expanded again" do
+    out = Format.expand("<$0> $1-", ["me", "echo", "$HOME", "$$", "$0"], %{})
+    assert out == "<me> echo $HOME $$ $0"
+    assert Format.expand("cost $$5", [], %{}) == "cost $5"
+    assert Format.strip_codes(Format.escape("100%K4 done")) == "100%K4 done"
+  end
+
   test "theme switching updates 24-bit palette slots immediately" do
     assert :ok = Store.load_theme("bitchx")
     assert Store.palette_rgb(4) == {:rgb, 255, 85, 85}

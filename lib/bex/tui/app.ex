@@ -9,7 +9,8 @@ defmodule Bex.TUI.App do
       Status-1:  Light separator (─)
       Status:    BitchX status bar ([Win] [nick] [target] [server] [Act: ...])
       Status+1:  Light separator (─)
-      Bottom:    Custom grapheme-safe BitchX input band (2 rows)
+      Bottom:    Custom grapheme-safe BitchX input band (2 rows, grows with
+                 the text up to a third of the screen, scrolls to the cursor)
 
   Coalesces background `:windows_changed` notifications onto a 33ms (~30fps)
   pull timer while keeping direct keyboard input immediate, and requests
@@ -32,7 +33,10 @@ defmodule Bex.TUI.App do
   alias Bex.TUI.Input
   alias Bex.Windows
 
-  @chrome_rows 8
+  # Rows above and between the panes, not counting the input band.
+  @bar_rows 6
+  @input_min_rows 2
+  @input_max_rows 12
   @refresh_ms 33
 
   defstruct input: Input.new(),
@@ -40,6 +44,7 @@ defmodule Bex.TUI.App do
             clock: "00:00:00",
             frame_w: 100,
             frame_h: 30,
+            snap_h: 0,
             refresh_pending?: false,
             stop_vm?: false
 
@@ -88,7 +93,7 @@ defmodule Bex.TUI.App do
   end
 
   def handle_info({:sync_frame_size, w, h}, state) do
-    if state.frame_w == w and state.frame_h == h do
+    if state.frame_w == w and state.frame_h == h and state.snap_h == chat_height(state) do
       {:noreply, state, render?: false}
     else
       {:noreply, pull_snapshot(%{state | frame_w: w, frame_h: h})}
@@ -260,10 +265,10 @@ defmodule Bex.TUI.App do
   def render(state, frame) do
     w = max(1, frame.width)
     h = max(1, frame.height)
-    chat_h = max(1, h - @chrome_rows)
+    chat_h = chat_height(%{state | frame_w: w, frame_h: h})
 
     snap =
-      if state.snapshot != nil and state.frame_w == w and state.frame_h == h do
+      if state.snapshot != nil and state.frame_w == w and state.frame_h == h and state.snap_h == chat_h do
         state.snapshot
       else
         send(self(), {:sync_frame_size, w, h})
@@ -292,7 +297,7 @@ defmodule Bex.TUI.App do
         {:length, 1},
         {:length, 1},
         {:length, 1},
-        {:length, 2}
+        {:length, input_rows(state, w, h)}
       ])
 
     active = snap.active
@@ -393,17 +398,17 @@ defmodule Bex.TUI.App do
       style: %Style{fg: bar_fg, bg: bar_bg, modifiers: [:bold]}
     }
 
-    # 6. Custom BitchX Input bar
-    prompt = " [#{chan_label}] ❯ "
+    # 6. Custom BitchX Input bar: wrapped here, scrolled to keep the cursor in view
     prompt_style = %Style{fg: accent_fg, bg: input_bg, modifiers: [:bold]}
     text_style = %Style{fg: text_fg, bg: input_bg}
     cursor_style = %Style{fg: input_bg, bg: accent_fg, modifiers: [:bold]}
-    input_line = Input.render_line(state.input, prompt, prompt_style, text_style, cursor_style)
+
+    {input_lines, _total} =
+      Input.layout(state.input, prompt(chan_label), input_r.width, input_r.height, prompt_style, text_style, cursor_style)
 
     input_widget = %Paragraph{
-      text: input_line,
-      style: %Style{fg: text_fg, bg: input_bg},
-      wrap: true
+      text: input_lines,
+      style: %Style{fg: text_fg, bg: input_bg}
     }
 
     [
@@ -421,8 +426,24 @@ defmodule Bex.TUI.App do
   end
 
   defp pull_snapshot(state) do
-    chat_h = max(1, state.frame_h - @chrome_rows)
-    %{state | snapshot: Windows.snapshot(chat_h, state.frame_w)}
+    chat_h = chat_height(state)
+    %{state | snapshot: Windows.snapshot(chat_h, state.frame_w), snap_h: chat_h}
+  end
+
+  defp prompt(chan_label), do: " [#{chan_label}] ❯ "
+
+  # Input band height: what the text needs, at least @input_min_rows, at most
+  # a third of the screen (capped at @input_max_rows).
+  defp input_rows(state, w, h) do
+    cap = h |> div(3) |> min(@input_max_rows) |> max(@input_min_rows)
+    label = if state.snapshot, do: state.snapshot.active.target || state.snapshot.active.name, else: "status"
+    none = %Style{}
+    {_, total} = Input.layout(state.input, prompt(label), w, cap, none, none, none)
+    total |> max(@input_min_rows) |> min(cap)
+  end
+
+  defp chat_height(state) do
+    max(1, state.frame_h - @bar_rows - input_rows(state, state.frame_w, state.frame_h))
   end
 
   defp render_chat_pane(win, %Rect{} = rect, text_fg, bg) do

@@ -49,12 +49,19 @@ defmodule Bex.Format do
         stringify_keys(ctx)
       )
 
-    # First pass expands $BANNER and variables/positionals; second pass resolves
-    # any nested expandos introduced by $BANNER.
+    # Named expandos ($BANNER, variables, context) expand twice so a nested
+    # FSET like $BANNER resolves. Positionals ($0, $1-, $*) and $$ go in last,
+    # in one pass, so text inside an argument is never itself expanded: an
+    # agent line or shell command holding `$HOME` prints as written.
     template
-    |> expand_once(args, base_ctx)
-    |> expand_once(args, base_ctx)
+    |> expand_names(base_ctx)
+    |> expand_names(base_ctx)
+    |> expand_positionals(args)
   end
+
+  @doc "Escape `%` so `to_line/2` prints `text` as written instead of reading colour codes in it."
+  @spec escape(String.t()) :: String.t()
+  def escape(text) when is_binary(text), do: String.replace(text, "%", "%%")
 
   @spec to_line(String.t(), Style.t()) :: Line.t()
   def to_line(text, base_style \\ %Style{}) when is_binary(text) do
@@ -81,37 +88,41 @@ defmodule Bex.Format do
 
   # --- Expando substitution ---
 
-  defp expand_once(str, args, ctx) do
-    Regex.replace(~r/\$(?:\*|[0-9]+-?|[A-Za-z_][A-Za-z0-9_]*|\$)/, str, fn match ->
-      case match do
-        "$$" ->
-          "$"
+  # `$$` is matched so the `$` after it is never read as an expando start; it
+  # stays `$$` here and becomes `$` in expand_positionals/2.
+  defp expand_names(str, ctx) do
+    Regex.replace(~r/\$(?:\$|[A-Za-z_][A-Za-z0-9_]*)/, str, fn
+      "$$" ->
+        "$$"
 
-        "$*" ->
-          Enum.join(args, " ")
+      "$" <> name ->
+        upper = String.upcase(name)
 
-        "$" <> rest ->
-          cond do
-            String.ends_with?(rest, "-") and Regex.match?(~r/^[0-9]+-$/, rest) ->
-              idx = rest |> String.trim_trailing("-") |> String.to_integer()
-              args |> Enum.drop(idx) |> Enum.join(" ")
+        cond do
+          Map.has_key?(ctx, upper) -> Map.fetch!(ctx, upper)
+          Map.has_key?(ctx, name) -> Map.fetch!(ctx, name)
+          (v = Store.get_var(upper, "")) != "" -> v
+          (f = Store.get_fset(upper, "")) != "" -> f
+          true -> ""
+        end
+    end)
+  end
 
-            Regex.match?(~r/^[0-9]+$/, rest) ->
-              idx = String.to_integer(rest)
-              Enum.at(args, idx, "")
+  defp expand_positionals(str, args) do
+    Regex.replace(~r/\$(?:\$|\*|[0-9]+-?)/, str, fn
+      "$$" ->
+        "$"
 
-            true ->
-              upper = String.upcase(rest)
+      "$*" ->
+        Enum.join(args, " ")
 
-              cond do
-                Map.has_key?(ctx, upper) -> Map.fetch!(ctx, upper)
-                Map.has_key?(ctx, rest) -> Map.fetch!(ctx, rest)
-                (v = Store.get_var(upper, "")) != "" -> v
-                (f = Store.get_fset(upper, "")) != "" -> f
-                true -> ""
-              end
-          end
-      end
+      "$" <> rest ->
+        if String.ends_with?(rest, "-") do
+          idx = rest |> String.trim_trailing("-") |> String.to_integer()
+          args |> Enum.drop(idx) |> Enum.join(" ")
+        else
+          Enum.at(args, String.to_integer(rest), "")
+        end
     end)
   end
 
