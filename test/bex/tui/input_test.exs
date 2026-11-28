@@ -44,4 +44,36 @@ defmodule Bex.TUI.InputTest do
 
     assert Input.text(nick_done) == "agent01: "
   end
+
+  test "kill ring, yank, word moves, alt+d" do
+    inp = Input.new() |> Input.insert("one two three")
+    inp = Input.kill_prev_word(inp)
+    assert Input.text(inp) == "one two "
+    inp = inp |> Input.move_home() |> Input.yank()
+    assert Input.text(inp) == "threeone two "
+
+    inp = Input.new() |> Input.insert("alpha beta gamma") |> Input.move_home() |> Input.word_right()
+    assert inp.cursor == 5
+    inp = Input.kill_next_word(inp)
+    assert Input.text(inp) == "alpha gamma"
+    inp = inp |> Input.move_end() |> Input.word_left()
+    assert inp.cursor == 6
+  end
+
+  test "tab cycles candidates and completes #channels" do
+    inp = Input.new() |> Input.insert("a")
+    inp = Input.tab_complete(inp, [], ["alice", "amy"])
+    assert Input.text(inp) == "alice: "
+    inp = Input.tab_complete(inp, [], ["alice", "amy"])
+    assert Input.text(inp) == "amy: "
+    inp = Input.tab_complete(inp, [], ["alice", "amy"])
+    assert Input.text(inp) == "alice: "
+
+    chan = Input.new() |> Input.insert("/join #th") |> Input.tab_complete(["join"], [], ["#thedraw", "#other"])
+    assert Input.text(chan) == "/join #thedraw "
+  end
+
+  test "insert drops control bytes" do
+    assert Input.new() |> Input.insert("a\e[31mb\x07c\nd") |> Input.text() == "a[31mbc d"
+  end
 end

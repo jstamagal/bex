@@ -107,65 +107,14 @@ defmodule Bex.TUI.App do
     {:noreply, state, render?: false}
   end
 
-  # Clean exit on Ctrl+C
-  def handle_event(%Event.Key{code: "c", modifiers: mods}, state) when is_list(mods) do
-    if "ctrl" in mods do
-      Commands.execute_input("/quit Ctrl+C")
-      {:stop, state}
-    else
-      {:noreply, %{state | input: Input.insert(state.input, "c")}}
-    end
+  # Any key but Tab ends a Tab-completion cycle.
+  def handle_event(%Event.Key{code: code} = k, state) do
+    state = if code == "tab", do: state, else: %{state | input: Input.reset_tab(state.input)}
+    key(k, state)
   end
 
-  # Window switching: Alt+1..9
-  def handle_event(%Event.Key{code: digit, modifiers: mods}, state)
-      when digit in ~w(1 2 3 4 5 6 7 8 9) and is_list(mods) do
-    if "alt" in mods do
-      Windows.switch_to(String.to_integer(digit))
-      {:noreply, pull_snapshot(state)}
-    else
-      {:noreply, %{state | input: Input.insert(state.input, digit)}}
-    end
-  end
-
-  # Ctrl+X => next window (classic ircII/BitchX binding)
-  def handle_event(%Event.Key{code: "x", modifiers: mods}, state) when is_list(mods) do
-    if "ctrl" in mods do
-      Windows.next_window()
-      {:noreply, pull_snapshot(state)}
-    else
-      {:noreply, %{state | input: Input.insert(state.input, "x")}}
-    end
-  end
-
-  # Alt+Left / Alt+Right => prev / next window
-  def handle_event(%Event.Key{code: "left", modifiers: mods}, state) do
-    if "alt" in mods do
-      Windows.prev_window()
-      {:noreply, pull_snapshot(state)}
-    else
-      {:noreply, %{state | input: Input.move_left(state.input)}}
-    end
-  end
-
-  def handle_event(%Event.Key{code: "right", modifiers: mods}, state) do
-    if "alt" in mods do
-      Windows.next_window()
-      {:noreply, pull_snapshot(state)}
-    else
-      {:noreply, %{state | input: Input.move_right(state.input)}}
-    end
-  end
-
-  # Scrollback
-  def handle_event(%Event.Key{code: "page_up"}, state) do
-    Windows.scroll(10)
-    {:noreply, pull_snapshot(state)}
-  end
-
-  def handle_event(%Event.Key{code: "page_down"}, state) do
-    Windows.scroll(-10)
-    {:noreply, pull_snapshot(state)}
+  def handle_event(%Event.Paste{content: text}, state) do
+    {:noreply, %{state | input: Input.insert(state.input, text)}}
   end
 
   def handle_event(%Event.Mouse{kind: "scroll_up"}, state) do
@@ -178,54 +127,160 @@ defmodule Bex.TUI.App do
     {:noreply, pull_snapshot(state)}
   end
 
-  # Submit input
-  def handle_event(%Event.Key{code: "enter"}, state) do
-    {line, next_input} = Input.submit(state.input)
-    Windows.scroll_bottom()
+  def handle_event(%Event.Resize{width: w, height: h}, state) do
+    state = %{state | frame_w: max(1, w), frame_h: max(1, h)}
+    {:noreply, pull_snapshot(state)}
+  end
 
-    case Commands.execute_input(line) do
-      :quit -> {:stop, %{state | input: next_input}}
-      :ok -> {:noreply, pull_snapshot(%{state | input: next_input})}
+  def handle_event(_other, state) do
+    {:noreply, state, render?: false}
+  end
+
+  # Ctrl+C: clear the line; on an empty line, quit.
+  defp key(%Event.Key{code: "c", modifiers: mods}, state) when is_list(mods) do
+    cond do
+      "ctrl" not in mods ->
+        {:noreply, %{state | input: Input.insert(state.input, "c")}}
+
+      Input.text(state.input) != "" ->
+        {:noreply, %{state | input: Input.set_text(state.input, "")}}
+
+      true ->
+        Commands.execute_input("/quit Ctrl+C")
+        {:stop, state}
     end
   end
 
-  # Tab completion
-  def handle_event(%Event.Key{code: "tab"}, state) do
+  # Window switching: Alt+1..9, Alt+0 = 10
+  defp key(%Event.Key{code: digit, modifiers: mods}, state)
+       when digit in ~w(0 1 2 3 4 5 6 7 8 9) and is_list(mods) do
+    if "alt" in mods do
+      Windows.switch_to(if digit == "0", do: 10, else: String.to_integer(digit))
+      {:noreply, pull_snapshot(state)}
+    else
+      {:noreply, %{state | input: Input.insert(state.input, digit)}}
+    end
+  end
+
+  # Ctrl+X / Ctrl+N => next window, Ctrl+P => prev (ircII/BitchX bindings)
+  defp key(%Event.Key{code: c, modifiers: mods}, state) when c in ["x", "n", "p"] and is_list(mods) do
+    cond do
+      "ctrl" in mods and c == "p" ->
+        Windows.prev_window()
+        {:noreply, pull_snapshot(state)}
+
+      "ctrl" in mods ->
+        Windows.next_window()
+        {:noreply, pull_snapshot(state)}
+
+      true ->
+        {:noreply, %{state | input: Input.insert(state.input, c)}}
+    end
+  end
+
+  # Alt+Left / Alt+Right => prev / next window; Ctrl+Left / Ctrl+Right => word
+  defp key(%Event.Key{code: "left", modifiers: mods}, state) do
+    cond do
+      "alt" in mods ->
+        Windows.prev_window()
+        {:noreply, pull_snapshot(state)}
+
+      "ctrl" in mods ->
+        {:noreply, %{state | input: Input.word_left(state.input)}}
+
+      true ->
+        {:noreply, %{state | input: Input.move_left(state.input)}}
+    end
+  end
+
+  defp key(%Event.Key{code: "right", modifiers: mods}, state) do
+    cond do
+      "alt" in mods ->
+        Windows.next_window()
+        {:noreply, pull_snapshot(state)}
+
+      "ctrl" in mods ->
+        {:noreply, %{state | input: Input.word_right(state.input)}}
+
+      true ->
+        {:noreply, %{state | input: Input.move_right(state.input)}}
+    end
+  end
+
+  # Scrollback
+  defp key(%Event.Key{code: "page_up"}, state) do
+    Windows.scroll(10)
+    {:noreply, pull_snapshot(state)}
+  end
+
+  defp key(%Event.Key{code: "page_down"}, state) do
+    Windows.scroll(-10)
+    {:noreply, pull_snapshot(state)}
+  end
+
+  # Submit input
+  defp key(%Event.Key{code: "enter"}, state) do
+    {line, next_input} = Input.submit(state.input)
+    Windows.scroll_bottom()
+
+    case run_line(line) do
+      :quit -> {:stop, %{state | input: next_input}}
+      _ -> {:noreply, pull_snapshot(%{state | input: next_input})}
+    end
+  end
+
+  # Tab completion: /commands, #channels, nicks; Tab again cycles
+  defp key(%Event.Key{code: "tab"}, state) do
     nicks = if state.snapshot, do: state.snapshot.active.nicks, else: []
-    input = Input.tab_complete(state.input, Commands.known_commands(), nicks)
+    chans = for w <- Windows.list_windows(), is_binary(w.target), Transport.channel?(w.target), do: w.target
+    input = Input.tab_complete(state.input, Commands.known_commands(), nicks, chans)
     {:noreply, %{state | input: input}}
   end
 
   # History & basic navigation
-  def handle_event(%Event.Key{code: "up"}, state), do: {:noreply, %{state | input: Input.history_prev(state.input)}}
-  def handle_event(%Event.Key{code: "down"}, state), do: {:noreply, %{state | input: Input.history_next(state.input)}}
-  def handle_event(%Event.Key{code: "home"}, state), do: {:noreply, %{state | input: Input.move_home(state.input)}}
-  def handle_event(%Event.Key{code: "end"}, state), do: {:noreply, %{state | input: Input.move_end(state.input)}}
-  def handle_event(%Event.Key{code: "backspace"}, state), do: {:noreply, %{state | input: Input.backspace(state.input)}}
-  def handle_event(%Event.Key{code: "delete"}, state), do: {:noreply, %{state | input: Input.delete(state.input)}}
+  defp key(%Event.Key{code: "up"}, state), do: {:noreply, %{state | input: Input.history_prev(state.input)}}
+  defp key(%Event.Key{code: "down"}, state), do: {:noreply, %{state | input: Input.history_next(state.input)}}
+  defp key(%Event.Key{code: "home"}, state), do: {:noreply, %{state | input: Input.move_home(state.input)}}
+  defp key(%Event.Key{code: "end"}, state), do: {:noreply, %{state | input: Input.move_end(state.input)}}
+
+  defp key(%Event.Key{code: "backspace", modifiers: mods}, state) do
+    if "alt" in mods,
+      do: {:noreply, %{state | input: Input.kill_prev_word(state.input)}},
+      else: {:noreply, %{state | input: Input.backspace(state.input)}}
+  end
+
+  defp key(%Event.Key{code: "delete"}, state), do: {:noreply, %{state | input: Input.delete(state.input)}}
 
   # Emacs bindings & printable chars
-  def handle_event(%Event.Key{code: code, modifiers: mods}, state) when is_binary(code) do
+  defp key(%Event.Key{code: code, modifiers: mods}, state) when is_binary(code) do
+    ctrl = "ctrl" in mods
+    alt = "alt" in mods
+
+    edit =
+      cond do
+        ctrl and code == "a" -> &Input.move_home/1
+        ctrl and code == "e" -> &Input.move_end/1
+        ctrl and code == "b" -> &Input.move_left/1
+        ctrl and code == "f" -> &Input.move_right/1
+        ctrl and code == "d" -> &Input.delete/1
+        ctrl and code == "k" -> &Input.kill_to_end/1
+        ctrl and code == "u" -> &Input.kill_to_start/1
+        ctrl and code == "w" -> &Input.kill_prev_word/1
+        ctrl and code == "y" -> &Input.yank/1
+        alt and code == "b" -> &Input.word_left/1
+        alt and code == "f" -> &Input.word_right/1
+        alt and code == "d" -> &Input.kill_next_word/1
+        true -> nil
+      end
+
     cond do
-      "ctrl" in mods and code == "a" ->
-        {:noreply, %{state | input: Input.move_home(state.input)}}
+      edit ->
+        {:noreply, %{state | input: edit.(state.input)}}
 
-      "ctrl" in mods and code == "e" ->
-        {:noreply, %{state | input: Input.move_end(state.input)}}
-
-      "ctrl" in mods and code == "k" ->
-        {:noreply, %{state | input: Input.kill_to_end(state.input)}}
-
-      "ctrl" in mods and code == "u" ->
-        {:noreply, %{state | input: Input.kill_to_start(state.input)}}
-
-      "ctrl" in mods and code == "w" ->
-        {:noreply, %{state | input: Input.kill_prev_word(state.input)}}
-
-      "ctrl" in mods and code == "l" ->
+      ctrl and code == "l" ->
         {:noreply, pull_snapshot(state)}
 
-      "ctrl" in mods or "alt" in mods ->
+      ctrl or alt ->
         {:noreply, state, render?: false}
 
       String.length(code) == 1 ->
@@ -236,13 +291,19 @@ defmodule Bex.TUI.App do
     end
   end
 
-  def handle_event(%Event.Resize{width: w, height: h}, state) do
-    state = %{state | frame_w: max(1, w), frame_h: max(1, h)}
-    {:noreply, pull_snapshot(state)}
-  end
+  defp key(_other, state), do: {:noreply, state, render?: false}
 
-  def handle_event(_other, state) do
-    {:noreply, state, render?: false}
+  # A command that raises prints an ERROR line instead of killing the TUI.
+  defp run_line(line) do
+    Commands.execute_input(line)
+  rescue
+    e ->
+      Windows.append_active(Bex.Format.expand(Store.get_fset("ERROR"), ["#{line}: #{Exception.message(e)}"]))
+      :ok
+  catch
+    :exit, why ->
+      Windows.append_active(Bex.Format.expand(Store.get_fset("ERROR"), ["#{line}: #{inspect(why)}"]))
+      :ok
   end
 
   @impl true

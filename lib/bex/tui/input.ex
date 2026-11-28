@@ -15,16 +15,23 @@ defmodule Bex.TUI.Input do
           cursor: non_neg_integer(),
           history: [String.t()],
           history_idx: non_neg_integer() | nil,
-          draft: String.t()
+          draft: String.t(),
+          kill: String.t(),
+          tab: nil | %{cands: [String.t()], idx: non_neg_integer(), start: non_neg_integer(), suffix: String.t()}
         }
 
   defstruct graphemes: [],
             cursor: 0,
             history: [],
             history_idx: nil,
-            draft: ""
+            draft: "",
+            kill: "",
+            tab: nil
 
   def new, do: %__MODULE__{}
+
+  @doc "Forget the Tab cycle; the next Tab starts a fresh completion."
+  def reset_tab(%__MODULE__{} = input), do: %{input | tab: nil}
 
   @spec text(t()) :: String.t()
   def text(%__MODULE__{graphemes: g}), do: Enum.join(g)
@@ -37,7 +44,7 @@ defmodule Bex.TUI.Input do
 
   @spec insert(t(), String.t()) :: t()
   def insert(%__MODULE__{graphemes: g, cursor: c} = input, str) when is_binary(str) do
-    clean = String.replace(str, ["\r", "\n"], " ")
+    clean = str |> String.replace(["\r\n", "\r", "\n"], " ") |> String.replace(~r/[\x00-\x1f\x7f]/u, "")
     added = String.graphemes(clean)
     {left, right} = Enum.split(g, c)
     %{input | graphemes: left ++ added ++ right, cursor: c + length(added), history_idx: nil}
@@ -73,28 +80,47 @@ defmodule Bex.TUI.Input do
 
   @spec kill_to_end(t()) :: t()
   def kill_to_end(%__MODULE__{graphemes: g, cursor: c} = input) do
-    %{input | graphemes: Enum.take(g, c), history_idx: nil}
+    %{input | graphemes: Enum.take(g, c), kill: g |> Enum.drop(c) |> Enum.join(), history_idx: nil}
   end
 
   @spec kill_to_start(t()) :: t()
   def kill_to_start(%__MODULE__{graphemes: g, cursor: c} = input) do
-    %{input | graphemes: Enum.drop(g, c), cursor: 0, history_idx: nil}
+    %{input | graphemes: Enum.drop(g, c), kill: g |> Enum.take(c) |> Enum.join(), cursor: 0, history_idx: nil}
   end
 
   @spec kill_prev_word(t()) :: t()
   def kill_prev_word(%__MODULE__{cursor: 0} = input), do: input
 
   def kill_prev_word(%__MODULE__{graphemes: g, cursor: c} = input) do
-    {left, right} = Enum.split(g, c)
+    s = word_start(g, c)
+    %{input | graphemes: Enum.take(g, s) ++ Enum.drop(g, c), kill: g |> Enum.slice(s, c - s) |> Enum.join(), cursor: s, history_idx: nil}
+  end
 
-    trimmed =
-      left
-      |> Enum.reverse()
-      |> Enum.drop_while(&(&1 == " "))
-      |> Enum.drop_while(&(&1 != " "))
-      |> Enum.reverse()
+  @doc "Alt+D: kill the word after the cursor."
+  def kill_next_word(%__MODULE__{graphemes: g, cursor: c} = input) do
+    e = word_end(g, c)
+    %{input | graphemes: Enum.take(g, c) ++ Enum.drop(g, e), kill: g |> Enum.slice(c, e - c) |> Enum.join(), history_idx: nil}
+  end
 
-    %{input | graphemes: trimmed ++ right, cursor: length(trimmed), history_idx: nil}
+  @doc "Ctrl+Y: insert the last killed text."
+  def yank(%__MODULE__{kill: ""} = input), do: input
+  def yank(%__MODULE__{kill: k} = input), do: insert(input, k)
+
+  def word_left(%__MODULE__{graphemes: g, cursor: c} = input), do: %{input | cursor: word_start(g, c)}
+  def word_right(%__MODULE__{graphemes: g, cursor: c} = input), do: %{input | cursor: word_end(g, c)}
+
+  defp word_start(g, c) do
+    rev = g |> Enum.take(c) |> Enum.reverse()
+    trail = rev |> Enum.take_while(&(&1 == " ")) |> length()
+    word = rev |> Enum.drop(trail) |> Enum.take_while(&(&1 != " ")) |> length()
+    c - trail - word
+  end
+
+  defp word_end(g, c) do
+    fwd = Enum.drop(g, c)
+    lead = fwd |> Enum.take_while(&(&1 == " ")) |> length()
+    word = fwd |> Enum.drop(lead) |> Enum.take_while(&(&1 != " ")) |> length()
+    c + lead + word
   end
 
   @spec submit(t()) :: {String.t(), t()}
@@ -107,7 +133,7 @@ defmodule Bex.TUI.Input do
         non_empty -> [non_empty | List.delete(hist, non_empty)] |> Enum.take(@max_history)
       end
 
-    {line, %__MODULE__{history: new_hist}}
+    {line, %__MODULE__{history: new_hist, kill: input.kill}}
   end
 
   @spec history_prev(t()) :: t()
@@ -141,44 +167,51 @@ defmodule Bex.TUI.Input do
     %{input | graphemes: g, cursor: length(g), history_idx: next}
   end
 
-  @spec tab_complete(t(), [String.t()], [String.t()]) :: t()
-  def tab_complete(%__MODULE__{graphemes: g, cursor: c} = input, commands, nicks) do
-    {left, right} = Enum.split(g, c)
-    left_str = Enum.join(left)
+  @doc """
+  Tab: `/commands` at line start, `#channels` (from `channels`), else nicks.
+  Tab again cycles through the candidates until any other key resets it.
+  """
+  @spec tab_complete(t(), [String.t()], [String.t()], [String.t()]) :: t()
+  def tab_complete(input, commands, nicks, channels \\ [])
 
-    cond do
-      Regex.match?(~r/^\/[A-Za-z0-9_-]*$/, left_str) ->
-        prefix = String.downcase(String.slice(left_str, 1..-1//1))
+  def tab_complete(%__MODULE__{tab: %{cands: cands, idx: i, start: s, suffix: suf} = tab} = input, _commands, _nicks, _chans) do
+    i = rem(i + 1, length(cands))
+    put_completion(input, s, Enum.at(cands, i) <> suf, %{tab | idx: i})
+  end
 
-        case Enum.find(commands, &String.starts_with?(&1, prefix)) do
-          nil ->
-            input
+  def tab_complete(%__MODULE__{graphemes: g, cursor: c} = input, commands, nicks, channels) do
+    s = word_start(g, c)
+    word = g |> Enum.slice(s, c - s) |> Enum.join()
+    down = String.downcase(word)
 
-          match ->
-            replacement = String.graphemes("/" <> match <> " ")
-            %{input | graphemes: replacement ++ right, cursor: length(replacement)}
-        end
+    {cands, suf} =
+      cond do
+        word == "" ->
+          {[], ""}
 
-      true ->
-        {before_word, word} = split_last_word(left_str)
+        s == 0 and String.starts_with?(word, "/") ->
+          prefix = String.slice(down, 1..-1//1)
+          {commands |> Enum.filter(&String.starts_with?(&1, prefix)) |> Enum.uniq() |> Enum.map(&("/" <> &1)), " "}
 
-        if word == "" do
-          input
-        else
-          down = String.downcase(word)
-          clean_nicks = Enum.map(nicks, &Regex.replace(~r/^[@+%&~]+/, &1, ""))
+        String.starts_with?(word, "#") ->
+          {channels |> Enum.filter(&String.starts_with?(String.downcase(&1), down)) |> Enum.uniq(), " "}
 
-          case Enum.find(clean_nicks, &String.starts_with?(String.downcase(&1), down)) do
-            nil ->
-              input
+        true ->
+          {nicks
+           |> Enum.map(&Regex.replace(~r/^[@+%&~]+/, &1, ""))
+           |> Enum.filter(&String.starts_with?(String.downcase(&1), down))
+           |> Enum.uniq(), if(s == 0, do: ": ", else: " ")}
+      end
 
-            match ->
-              suffix = if before_word == "", do: ": ", else: " "
-              new_left = String.graphemes(before_word <> match <> suffix)
-              %{input | graphemes: new_left ++ right, cursor: length(new_left)}
-          end
-        end
+    case cands do
+      [] -> input
+      [first | _] -> put_completion(input, s, first <> suf, %{cands: cands, idx: 0, start: s, suffix: suf})
     end
+  end
+
+  defp put_completion(%__MODULE__{graphemes: g, cursor: c} = input, s, repl, tab) do
+    r = String.graphemes(repl)
+    %{input | graphemes: Enum.take(g, s) ++ r ++ Enum.drop(g, c), cursor: s + length(r), tab: tab}
   end
 
   @spec render_line(t(), String.t(), Style.t(), Style.t(), Style.t()) :: Line.t()
@@ -202,12 +235,5 @@ defmodule Bex.TUI.Input do
       |> Enum.reject(&is_nil/1)
 
     Line.new(spans)
-  end
-
-  defp split_last_word(str) do
-    case Regex.run(~r/^(.*?)(\S+)$/s, str) do
-      [_, head, word] -> {head, word}
-      _ -> {str, ""}
-    end
   end
 end
