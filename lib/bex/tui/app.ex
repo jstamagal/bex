@@ -241,6 +241,11 @@ defmodule Bex.TUI.App do
     end
   end
 
+  # Bracketed paste: the whole paste arrives as one event, line breaks kept.
+  def handle_event(%Event.Paste{content: text}, state) do
+    {:noreply, %{state | input: Input.paste(state.input, text)}}
+  end
+
   def handle_event(%Event.Resize{width: w, height: h}, state) do
     state = %{state | frame_w: max(1, w), frame_h: max(1, h)}
     {:noreply, pull_snapshot(state)}

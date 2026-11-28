@@ -132,14 +132,17 @@ defmodule Bex.Hooks do
     Windows.append_target(ev.transport_id, ev.target, show("THOUGHT", [ev.source || "?", ev.text], ev))
   end
 
+  # A multi-line message (a paste sent to an agent) prints one row per line.
   defp default_handle(%Event{type: :privmsg, meta: %{own?: true}} = ev) do
-    line = show("PUBLIC_OWN", [ev.source || "me", ev.text], ev)
-    Windows.append_target(ev.transport_id, ev.target, line)
+    for text <- split_rows(ev.text) do
+      Windows.append_target(ev.transport_id, ev.target, show("PUBLIC_OWN", [ev.source || "me", text], ev))
+    end
   end
 
   defp default_handle(%Event{type: :privmsg} = ev) do
-    line = show("PUBLIC", [ev.source || "?", ev.text], ev)
-    Windows.append_target(ev.transport_id, ev.target, line)
+    for text <- split_rows(ev.text) do
+      Windows.append_target(ev.transport_id, ev.target, show("PUBLIC", [ev.source || "?", text], ev))
+    end
   end
 
   defp default_handle(%Event{type: :action} = ev) do
@@ -218,6 +221,13 @@ defmodule Bex.Hooks do
 
   # Arguments are escaped so `%` in a message prints as written.
   defp show(fset, args, ev), do: Format.expand(Store.get_fset(fset), Enum.map(args, &Format.escape/1), event_ctx(ev))
+
+  defp split_rows(text) do
+    case text |> String.split(["\r\n", "\n", "\r"]) |> Enum.drop_while(&(&1 == "")) do
+      [] -> [""]
+      rows -> rows
+    end
+  end
 
   defp clip(text, cols) do
     if String.length(text) > cols, do: String.slice(text, 0, cols - 1) <> "…", else: text

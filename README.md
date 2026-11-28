@@ -36,6 +36,9 @@ ACP session, started in the directory you ran `bex` from.
   agent that offers no allow option is refused with an error line.
 - The input bar grows with what you type, up to a third of the screen, and
   scrolls so the cursor line is always visible.
+- Paste works (bracketed paste). Line breaks are kept and show as `↵`; an
+  agent gets the paste as one multi-line prompt, an IRC channel gets one
+  message per line.
 - `/cancel` stops the turn and drops the queue. `/join #other` on the agent's
   window opens a second session, `/part` closes one, `/disconnect` stops the
   agent.

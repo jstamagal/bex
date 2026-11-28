@@ -43,6 +43,27 @@ defmodule Bex.TUI.Input do
     %{input | graphemes: left ++ added ++ right, cursor: c + length(added), history_idx: nil}
   end
 
+  @doc """
+  Inserts pasted text at the cursor. Line breaks are kept as `"\n"` (CRLF and
+  CR become LF), tabs become four spaces, other control characters are dropped.
+  """
+  @spec paste(t(), String.t()) :: t()
+  def paste(%__MODULE__{graphemes: g, cursor: c} = input, str) when is_binary(str) do
+    added =
+      str
+      |> String.replace(["\r\n", "\r"], "\n")
+      |> String.replace("\t", "    ")
+      |> String.graphemes()
+      |> Enum.reject(&control?/1)
+
+    {left, right} = Enum.split(g, c)
+    %{input | graphemes: left ++ added ++ right, cursor: c + length(added), history_idx: nil}
+  end
+
+  defp control?("\n"), do: false
+  defp control?(<<cp::utf8, _::binary>>), do: cp < 0x20 or cp == 0x7F
+  defp control?(_), do: false
+
   @spec backspace(t()) :: t()
   def backspace(%__MODULE__{cursor: 0} = input), do: input
 
@@ -240,20 +261,27 @@ defmodule Bex.TUI.Input do
   end
 
   # Greedy wrap by display width; a wide grapheme that would straddle the
-  # edge starts the next row.
+  # edge starts the next row. A pasted line break shows as `↵` and ends its row.
   defp wrap_cells(cells, width) do
     {rows, row, _used} =
-      Enum.reduce(cells, {[], [], 0}, fn {g, _, _} = cell, {rows, row, used} ->
-        w = grapheme_width(g)
+      Enum.reduce(cells, {[], [], 0}, fn {g, style, cur?}, {rows, row, used} ->
+        cell = if g == "\n", do: {"↵", style, cur?}, else: {g, style, cur?}
+        w = grapheme_width(elem(cell, 0))
 
-        if used + w > width and row != [] do
-          {[Enum.reverse(row) | rows], [cell], w}
-        else
-          {rows, [cell | row], used + w}
-        end
+        {rows, row, used} =
+          if used + w > width and row != [] do
+            {[Enum.reverse(row) | rows], [cell], w}
+          else
+            {rows, [cell | row], used + w}
+          end
+
+        if g == "\n", do: {[Enum.reverse(row) | rows], [], 0}, else: {rows, row, used}
       end)
 
-    Enum.reverse([Enum.reverse(row) | rows])
+    case row do
+      [] when rows != [] -> Enum.reverse(rows)
+      _ -> Enum.reverse([Enum.reverse(row) | rows])
+    end
   end
 
   defp row_line(row) do

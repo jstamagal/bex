@@ -30,6 +30,15 @@ defmodule Bex.TUI.AppTest do
     Process.sleep(40)
 
     assert Process.alive?(pid)
+
+    # A bracketed paste lands in the input whole and is sent on Enter
+    Runtime.inject_event(pid, %ExRatatui.Event.Paste{content: "/echo pasted\tok"})
+    Runtime.inject_event(pid, %Key{code: "enter", kind: "press"})
+    Process.sleep(40)
+
+    texts = Enum.map(Bex.Windows.snapshot().active.lines, fn l -> Enum.map_join(l.spans, & &1.content) end)
+    assert Enum.any?(texts, &String.contains?(&1, "pasted    ok"))
+
     GenServer.stop(pid)
   end
 end

@@ -167,24 +167,34 @@ defmodule Bex.Transport.IRC do
     {:reply, reply, state}
   end
 
+  # A multi-line (pasted) message goes out as one PRIVMSG per non-empty line.
   def handle_call({:send_msg, target, text}, _from, state) do
-    with :ok <- send_raw(state, "PRIVMSG #{target} :#{text}") do
-      Bus.emit_event(
-        Event.new(
-          transport_id: state.id,
-          protocol: :irc,
-          type: :privmsg,
-          source: state.nick,
-          target: target,
-          text: text,
-          meta: %{own?: true}
-        )
-      )
+    lines = text |> String.split(["\r\n", "\n", "\r"]) |> Enum.reject(&(String.trim(&1) == ""))
 
-      {:reply, :ok, state}
-    else
-      err -> {:reply, err, state}
-    end
+    reply =
+      Enum.reduce_while(lines, :ok, fn line, :ok ->
+        case send_raw(state, "PRIVMSG #{target} :#{line}") do
+          :ok ->
+            Bus.emit_event(
+              Event.new(
+                transport_id: state.id,
+                protocol: :irc,
+                type: :privmsg,
+                source: state.nick,
+                target: target,
+                text: line,
+                meta: %{own?: true}
+              )
+            )
+
+            {:cont, :ok}
+
+          err ->
+            {:halt, err}
+        end
+      end)
+
+    {:reply, reply, state}
   end
 
   def handle_call({:send_action, target, text}, _from, state) do

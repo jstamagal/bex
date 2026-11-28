@@ -60,6 +60,19 @@ defmodule Bex.TUI.InputTest do
     assert rows_text(lines) == ["ab", "🦍 "]
   end
 
+  test "paste keeps line breaks, turns tabs to spaces, drops other controls" do
+    inp = Input.new() |> Input.insert("say: ") |> Input.paste("one\r\n\ttwo\u0007\rthree")
+    assert Input.text(inp) == "say: one\n    two\nthree"
+    assert inp.cursor == length(String.graphemes(Input.text(inp)))
+  end
+
+  test "a pasted line break shows as ↵ and ends its row" do
+    s = %ExRatatui.Style{}
+    {lines, total} = Input.layout(Input.new() |> Input.paste("ab\ncd"), "> ", 20, 10, s, s, s)
+    assert total == 2
+    assert rows_text(lines) == ["> ab↵", "cd "]
+  end
+
   test "tab completion completes slash commands and channel nicks" do
     cmd_done =
       Input.new()
