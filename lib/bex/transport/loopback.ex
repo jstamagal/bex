@@ -304,7 +304,7 @@ defmodule Bex.Transport.Loopback do
       "streaming chunk ##{seq}: BEAM preemptive scheduler feels zero lag",
       "checking ACP JSON-RPC framing on bus",
       "running mix test (all green) [turn #{seq}]",
-      "patching %K09diff%K +%K0314%K -%K043%K lines in supervisor.ex",
+      "patching diff +14 -3 lines in supervisor.ex",
       "syncing agent state across IRC bus ##{seq}"
     ]
 

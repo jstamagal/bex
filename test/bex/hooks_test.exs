@@ -44,6 +44,20 @@ defmodule Bex.HooksTest do
     refute Enum.any?(texts, &String.contains?(&1, "top secret payload"))
   end
 
+  test "/on takes { cmds }, bare /command (bxi style), #serial, and empty ^ suppress" do
+    Store.delete_hooks(:public, :all)
+    on_exit(fn -> Store.delete_hooks(:public, :all) end)
+
+    Bex.Commands.execute_input(~s(/on ^public "*zzz*" /echo HOOKED $*))
+    Bex.Commands.execute_input(~s(/on #5 public "*yyy*" { echo BRACED }))
+    Bex.Commands.execute_input(~s(/on ^public "*xxx*"))
+
+    hooks = Store.list_hooks() |> Enum.filter(&(&1.type == :public)) |> Enum.sort_by(& &1.id)
+
+    assert [%{body: "/echo HOOKED $*", suppress?: true}, %{body: "echo BRACED", serial: 5}, %{body: "", suppress?: true}] =
+             Enum.map(hooks, &Map.take(&1, [:body, :suppress?, :serial]))
+  end
+
   test "ACP tool call and result render as a call row and capped result rows, text kept as written" do
     Store.load_defaults()
     Windows.ensure_target("acptest", "#js", focus?: true)

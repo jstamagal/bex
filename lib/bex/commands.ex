@@ -558,8 +558,11 @@ defmodule Bex.Commands do
         sys_msg("Removed #{count} hook(s) for #{event_name}")
 
       true ->
-        case Regex.run(~r/^(?:(-?\d+)\s+)?(\^?)([A-Za-z_]+)\s+"([^"]*)"\s*\{(.*)\}\s*$/s, rest) do
+        # Body is `{ cmds }` or a bare `/command` (bxi style); empty body with ^ just hides the default.
+        case Regex.run(~r/^(?:#?(-?\d+)\s+)?(\^?)([A-Za-z_]+)\s+"([^"]*)"\s*(.*)$/s, rest) do
           [_, serial, sup, ev_name, pat, body] ->
+            body = body |> String.trim() |> then(&Regex.replace(~r/^\{(.*)\}$/s, &1, "\\1")) |> String.trim()
+
             case normalize_event_type(ev_name) do
               nil ->
                 sys_err("Unknown event #{ev_name}. Events: #{Enum.join(Bex.Hooks.types(), " ")}")
@@ -571,7 +574,7 @@ defmodule Bex.Commands do
             end
 
           _ ->
-            sys_msg("Usage: /on [serial] [^]event \"pattern\" { commands }  |  /on -event  |  /off id")
+            sys_msg("Usage: /on [serial] [^]event \"pattern\" [{ commands } | /command]  |  /on -event  |  /off id")
         end
     end
   end
