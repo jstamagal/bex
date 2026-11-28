@@ -52,4 +52,16 @@ defmodule Bex.CommandsTest do
     assert :ok = Commands.execute_input("/demo 9999")
     assert active_text() =~ "Usage: /demo"
   end
+
+  test "rc file runs commands, skips comments; empty args do nothing" do
+    Windows.new_window(name: "rctest")
+    rc = Path.join(System.tmp_dir!(), "bexrc_test_#{System.unique_integer([:positive])}")
+    File.write!(rc, "# comment\n\n/set RCVAR yes\n/echo rc-ran\n")
+    assert :ok = Bex.run_rc(rc)
+    File.rm!(rc)
+    assert Store.get_var("RCVAR") == "yes"
+    assert active_text() =~ "rc-ran"
+    assert :ok = Bex.run_rc("/nonexistent/bexrc")
+    assert :ok = Bex.run_args("   ")
+  end
 end

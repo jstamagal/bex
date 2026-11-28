@@ -15,6 +15,8 @@ defmodule Bex do
   """
   def run(opts \\ []) do
     boot_local_bus()
+    run_rc()
+    run_args(System.get_env("BEX_ARGS", ""))
 
     tui_opts =
       opts
@@ -52,6 +54,28 @@ defmodule Bex do
 
         Windows.switch_to(2)
         :ok
+    end
+  end
+
+  @doc "Runs `~/.config/bex/bexrc`: one command per line, `#` comments."
+  def run_rc(path \\ Path.expand("~/.config/bex/bexrc")) do
+    if File.regular?(path) do
+      path
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+      |> Enum.each(&Commands.execute_input/1)
+    end
+
+    :ok
+  end
+
+  @doc "Launcher arguments become a `/server` command: `bex irc.libera.chat +6697 mynick`."
+  def run_args(args) do
+    case String.trim(args) do
+      "" -> :ok
+      a -> Commands.execute_input("/server " <> a)
     end
   end
 end

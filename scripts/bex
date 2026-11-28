@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
+# Arguments become a /server command: bex irc.libera.chat +6697 mynick
 set -euo pipefail
 
 PROJECT_DIR="/home/ronald_rump/Projects/bex"
 export BEX_CWD="${BEX_CWD:-$PWD}"
+export BEX_ARGS="$*"
 cd "$PROJECT_DIR"
 
 export MIX_ENV="${MIX_ENV:-prod}"
 
-if [ ! -d "_build/${MIX_ENV}/lib/bex/ebin" ]; then
-  mix compile
-fi
+mix compile --no-deps-check >/dev/null || { echo "bex: build failed; run: cd $PROJECT_DIR && MIX_ENV=$MIX_ENV mix compile" >&2; exit 1; }
 
 exec mix run --no-compile -e "Bex.run()"
