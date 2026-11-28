@@ -531,6 +531,6 @@ defmodule Bex.TUI.App do
   end
 
   defp now_clock do
-    Calendar.strftime(DateTime.utc_now(), "%H:%M:%S")
+    Bex.Format.clock(nil)
   end
 end

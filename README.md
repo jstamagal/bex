@@ -7,15 +7,20 @@ Built from the ground floor with strict one-way module boundaries so future tran
 ## Quick Start
 
 ```bash
-bex
+bex                               # local bus
+bex irc.libera.chat +6697 mynick  # args become /server
 ```
+
+`~/.config/bex/bexrc` runs at startup: one command per line, `#` comments. Themes load from `~/.config/bex/themes`, `~/.js/themes`, then the shipped set.
 
 Inside `bex`:
 - `/help` — command & keybind reference
-- `/theme bx` | `/theme bitchx` | `/theme paper` | `/theme porcelain` | `/theme splash3` — live 24-bit theme switching
+- `/theme` — list; `/theme bx|bitchx|paper|porcelain|splash3|claude|crush|github` — live 24-bit theme switching
+- `/query nick`, `/notice`, `/say`, `/lastlog word`, `/clear`, `/wc`, `/stats`, `/version`, `/hooks`, `/off n`; unknown `/CMD` goes raw to IRC
+- Keys: `Ctrl+N/P` and `Alt+0..9` windows, `Alt+B/F` word moves, `Ctrl+W/K/U` kill + `Ctrl+Y` yank, `Tab` completes nicks and `#chan`, `Ctrl+C` clears the line (quits when empty)
 - `/fset BANNER %K4*%K%K0*%K%K12*%K` and `/echo $BANNER freedom` — live 99-colour 24-bit `FSET` formatting
 - `/window split` / `/window unsplit` — ircII split panes (`Alt+1..9`, `Ctrl+X`, `Alt+Left/Right`)
-- `/demo start 20` / `/demo stop` — spawns 20 concurrent BEAM processes flooding `#thedraw` to feel zero-lag typing under multi-agent load
+- `/demo start 20` / `/demo 40 fast|insane` / `/demo stop` — spawns 20 concurrent BEAM processes flooding `#thedraw` to feel zero-lag typing under multi-agent load
 - `/server irc.libera.chat +6697 yournick` and `/join #channel` — connect to any real IRC server or local IRC bus (`+port` enables TLS)
 - `/on ^privmsg "*ping*" { echo %K09PONG!%K $* }` — intercept and override events with hooks
 
