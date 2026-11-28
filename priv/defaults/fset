@@ -121,15 +121,25 @@ fset PALETTE_98 #FFFFFF
 # Classic BitchX / ScrollZ formats
 fset BANNER %K4*%K%K0*%K%K12*%K
 fset TIMESTAMP %K14[$Z]%K
-fset PUBLIC %K14$Z%K %K12<%K%B%K11$0%K%B%K12>%K $1-
-fset PUBLIC_OWN %K14$Z%K %K10<%K%B%K09$0%K%B%K10>%K $1-
-fset ACTION %K14$Z%K %B%K13*%K%B %K13$0%K $1-
-fset NOTICE %K14$Z%K %K05-%K%B%K08$0%K%B%K05-%K $1-
+# Message fields: $0 source, $1 target, $2- text.
+fset PUBLIC %K14$Z%K %K12<%K%B%K11$0%K%B%K12>%K $2-
+fset PUBLIC_OWN %K14$Z%K %K10<%K%B%K09$0%K%B%K10>%K $2-
+fset PUBLIC_HL %K14$Z%K %K08<%K%B%K04$0%K%B%K08>%K %K08$2-%K
+fset MSG %K14$Z%K %K13*%K%B%K13$0%K%B%K13*%K $2-
+fset MSG_OWN %K14$Z%K %K13->*%K%K11$1%K%K13*%K $2-
+fset ACTION %K14$Z%K %B%K13*%K%B %K13$0%K $2-
+fset NOTICE %K14$Z%K %K05-%K%B%K08$0%K%B%K05-%K $2-
+fset NOTICE_OWN %K14$Z%K %K05->-%K%K08$1%K%K05-%K $2-
 fset JOIN %K14$Z%K $BANNER %B%K09$0%K%B (%K14$1%K) has joined %B%K11$2%K%B
 fset PART %K14$Z%K $BANNER %K07$0%K (%K14$1%K) has left %K11$2%K [%K14$3-%K]
+fset KICK %K14$Z%K $BANNER %K04$2%K was kicked from %K11$1%K by %B$0%B [%K14$3-%K]
 fset QUIT %K14$Z%K $BANNER %K04$0%K (%K14$1%K) quit [%K14$2-%K]
 fset NICK %K14$Z%K $BANNER %K11$0%K is now known as %B%K09$1%K%B
 fset TOPIC %K14$Z%K $BANNER Topic for %B%K11$0%K%B: $1-
+fset TOPIC_SET %K14$Z%K $BANNER %K11$0%K changed the topic of %B%K11$1%K%B to: $2-
+fset NAMES %K14$Z%K $BANNER %K11$0%K: %B$1%B nicks %K14(/names to list)%K
+fset MODE %K14$Z%K $BANNER mode/%K11$1%K %K14[%K$2-%K14]%K by %B$0%B
+fset SERVER %K14$Z%K %K14-%K%K12$0%K%K14-%K $1-
 fset SYSTEM %K14$Z%K $BANNER $0-
 fset ERROR %K14$Z%K %B%K04!!!%K%B %K04$0-%K
-fset RAW %K14$Z%K %K94[raw]%K $0-
+fset RAW %K14$Z%K %K94[raw]%K $1-

@@ -12,6 +12,7 @@ defmodule Bex.Store do
   @hooks_table :bex_hooks
   @aliases_table :bex_aliases
   @vars_table :bex_vars
+  @nicks_table :bex_transport_nicks
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -24,6 +25,7 @@ defmodule Bex.Store do
     create_table(@hooks_table, :ordered_set)
     create_table(@aliases_table, :set)
     create_table(@vars_table, :set)
+    create_table(@nicks_table, :set)
 
     load_defaults()
     load_theme("bx")
@@ -106,14 +108,23 @@ defmodule Bex.Store do
 
   # --- Themes ---
 
+  # User dirs first, so a user theme overrides a shipped one of the same name.
+  defp theme_dirs do
+    home = System.get_env("HOME", ".")
+    [Path.join(home, ".config/bex/themes"), Path.join(home, ".js/themes"), Path.join(priv_dir(), "defaults/themes")]
+  end
+
   @spec available_themes() :: [String.t()]
   def available_themes do
-    dir = Path.join(priv_dir(), "defaults/themes")
-
-    case File.ls(dir) do
-      {:ok, files} -> Enum.sort(files)
-      _ -> []
-    end
+    theme_dirs()
+    |> Enum.flat_map(fn dir ->
+      case File.ls(dir) do
+        {:ok, files} -> Enum.filter(files, &File.regular?(Path.join(dir, &1)))
+        _ -> []
+      end
+    end)
+    |> Enum.uniq()
+    |> Enum.sort()
   end
 
   @spec load_defaults() :: :ok
@@ -125,9 +136,9 @@ defmodule Bex.Store do
   @spec load_theme(String.t()) :: :ok | {:error, String.t()}
   def load_theme(name) do
     clean = name |> String.trim() |> String.downcase()
-    path = Path.join([priv_dir(), "defaults/themes", clean])
+    path = theme_dirs() |> Enum.map(&Path.join(&1, clean)) |> Enum.find(&File.regular?/1)
 
-    if File.regular?(path) do
+    if path && not String.contains?(clean, "/") do
       load_defaults()
       load_fset_file(path)
       set_var("THEME", clean)
@@ -196,6 +207,22 @@ defmodule Bex.Store do
     @vars_table |> :ets.tab2list() |> Enum.sort_by(&elem(&1, 0))
   end
 
+  # --- Own nick per transport (highlight matching) ---
+
+  @spec put_transport_nick(String.t(), String.t()) :: :ok
+  def put_transport_nick(transport_id, nick) do
+    :ets.insert(@nicks_table, {transport_id, nick})
+    :ok
+  end
+
+  @spec transport_nick(String.t()) :: String.t() | nil
+  def transport_nick(transport_id) do
+    case :ets.lookup(@nicks_table, transport_id) do
+      [{_, nick}] -> nick
+      [] -> nil
+    end
+  end
+
   # --- Aliases (/ALIAS) ---
 
   @spec put_alias(String.t(), String.t()) :: :ok
@@ -220,51 +247,56 @@ defmodule Bex.Store do
   end
 
   # --- Hooks (/ON) ---
+  # Keyed {serial, id} in an ordered_set, so tab2list is run order: serial,
+  # then creation. `body` is a command line; `fun` (Elixir callers) gets the
+  # event and returns {:cont, ev} | {:halt, ev}.
 
-  @spec put_hook(atom(), String.t(), boolean(), String.t()) :: :ok
-  def put_hook(event_type, pattern, suppress?, body) do
+  @spec put_hook(atom(), String.t() | nil, boolean(), String.t() | nil, keyword()) :: pos_integer()
+  def put_hook(event_type, pattern, suppress?, body, opts \\ []) do
     id = System.unique_integer([:monotonic, :positive])
-    :ets.insert(@hooks_table, {{event_type, id}, %{pattern: pattern, suppress?: suppress?, body: body}})
-    :ok
+    serial = Keyword.get(opts, :serial, 0)
+    pattern = if pattern in [nil, "", "*"], do: nil, else: pattern
+
+    hook = %{
+      id: id,
+      type: event_type,
+      serial: serial,
+      pattern: pattern,
+      suppress?: suppress?,
+      body: body,
+      fun: Keyword.get(opts, :fun)
+    }
+
+    :ets.insert(@hooks_table, {{serial, id}, hook})
+    id
+  end
+
+  @spec delete_hook(integer()) :: :ok | {:error, :not_found}
+  def delete_hook(id) do
+    case :ets.select_delete(@hooks_table, [{{{:_, id}, :_}, [], [true]}]) do
+      0 -> {:error, :not_found}
+      _ -> :ok
+    end
   end
 
   @spec delete_hooks(atom(), String.t() | :all) :: non_neg_integer()
-  def delete_hooks(event_type, :all) do
-    keys =
-      @hooks_table
-      |> :ets.tab2list()
-      |> Enum.filter(fn {{et, _}, _} -> et == event_type end)
-      |> Enum.map(&elem(&1, 0))
-
-    Enum.each(keys, &:ets.delete(@hooks_table, &1))
-    length(keys)
-  end
-
   def delete_hooks(event_type, pattern) do
     keys =
-      @hooks_table
-      |> :ets.tab2list()
-      |> Enum.filter(fn {{et, _}, %{pattern: p}} -> et == event_type and p == pattern end)
-      |> Enum.map(&elem(&1, 0))
+      for {key, h} <- :ets.tab2list(@hooks_table),
+          h.type == event_type and (pattern == :all or h.pattern == pattern),
+          do: key
 
     Enum.each(keys, &:ets.delete(@hooks_table, &1))
     length(keys)
   end
 
-  @spec hooks_for(atom()) :: [map()]
-  def hooks_for(event_type) do
-    @hooks_table
-    |> :ets.tab2list()
-    |> Enum.filter(fn {{et, _}, _} -> et == event_type end)
-    |> Enum.map(&elem(&1, 1))
+  @spec list_hooks() :: [map()]
+  def list_hooks do
+    for {_, h} <- :ets.tab2list(@hooks_table), do: h
   end
 
-  @spec list_hooks() :: [{atom(), map()}]
-  def list_hooks do
-    @hooks_table
-    |> :ets.tab2list()
-    |> Enum.map(fn {{et, _}, data} -> {et, data} end)
-  end
+  @spec hooks?() :: boolean()
+  def hooks?, do: :ets.first(@hooks_table) != :"$end_of_table"
 
   @spec parse_hex(String.t()) :: {:ok, {:rgb, 0..255, 0..255, 0..255}} | :error
   def parse_hex("#" <> <<r::binary-size(2), g::binary-size(2), b::binary-size(2)>>) do

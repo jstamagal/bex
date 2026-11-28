@@ -22,7 +22,7 @@ defmodule Bex.Format do
     * `$0-`, `$1-`, ... — positional argument N through end joined by spaces
     * `$*` — all positional arguments joined by spaces
     * `$BANNER` — recursively expands `FSET BANNER`
-    * `$Z` — current `HH:MM:SS` timestamp
+    * `$Z` — local `HH:MM:SS` (the event's time inside hooks and renders)
     * `$C`, `$N`, `$S`, `$T`, `$W` — context expandos (channel, nick, server, target, window)
     * `$VAR` — lookup in `Bex.Store` variables or FSETs
   """
@@ -38,27 +38,58 @@ defmodule Bex.Format do
     to_line(expanded)
   end
 
+  @doc """
+  Expand expandos in one pass. Argument and context values go in as they are
+  and are never expanded again; an FSET named by `$NAME` is expanded in turn
+  (4 levels deep at most).
+  """
   @spec expand(String.t(), [String.t()], map()) :: String.t()
   def expand(template, args \\ [], ctx \\ %{}) when is_binary(template) do
-    base_ctx =
-      Map.merge(
-        %{
-          "Z" => Calendar.strftime(DateTime.utc_now(), "%H:%M:%S"),
-          "BANNER" => Store.get_fset("BANNER", "%K4*%K%K0*%K%K12*%K")
-        },
-        stringify_keys(ctx)
-      )
+    base_ctx = Map.merge(%{"Z" => clock(nil)}, stringify_keys(ctx))
+    expand_once(template, Enum.map(args, &to_string/1), base_ctx, 0)
+  end
 
-    # First pass expands $BANNER and variables/positionals; second pass resolves
-    # any nested expandos introduced by $BANNER.
-    template
-    |> expand_once(args, base_ctx)
-    |> expand_once(args, base_ctx)
+  @doc "Local `HH:MM:SS` for a UTC timestamp (now when nil)."
+  @spec clock(DateTime.t() | nil) :: String.t()
+  def clock(nil), do: clock(DateTime.utc_now())
+
+  def clock(%DateTime{} = dt) do
+    {_, {h, m, s}} = :calendar.universal_time_to_local_time(DateTime.to_naive(dt) |> NaiveDateTime.to_erl())
+    :io_lib.format("~2..0B:~2..0B:~2..0B", [h, m, s]) |> IO.iodata_to_binary()
+  end
+
+  @doc "Escape `%` so text prints literally through `to_line/1`."
+  @spec escape(String.t()) :: String.t()
+  def escape(text), do: String.replace(to_string(text), "%", "%%")
+
+  @doc """
+  Text from the network to markup: `%` is escaped, mIRC codes (^B bold, ^C
+  colour, ^O reset, ^V reverse, ^] italic, ^_ underline) become `%` codes,
+  every other control byte (ESC included) is dropped.
+  """
+  @spec irc_to_markup(String.t()) :: String.t()
+  def irc_to_markup(text) do
+    text
+    |> to_string()
+    |> escape()
+    |> String.replace(~r/\x03(\d{1,2})(?:,(\d{1,2}))?/, fn m ->
+      case Regex.run(~r/\x03(\d{1,2})(?:,(\d{1,2}))?/, m) do
+        [_, fg, bg] -> "%K#{fg},#{bg}"
+        [_, fg] -> "%K#{fg}"
+      end
+    end)
+    |> String.replace("\x03", "%K")
+    |> String.replace("\x02", "%B")
+    |> String.replace("\x0f", "%n")
+    |> String.replace("\x16", "%V")
+    |> String.replace("\x1d", "%I")
+    |> String.replace("\x1f", "%_")
+    |> String.replace(~r/[\x00-\x1f\x7f]/, "")
   end
 
   @spec to_line(String.t(), Style.t()) :: Line.t()
   def to_line(text, base_style \\ %Style{}) when is_binary(text) do
-    sanitized = String.replace(text, ["\r", "\n"], " ")
+    sanitized = text |> String.replace(["\r", "\n", "\t"], " ") |> String.replace(~r/[\x00-\x1f\x7f]/, "")
     spans = parse_spans(sanitized, base_style, base_style, [], "")
     Line.new(spans)
   end
@@ -81,7 +112,7 @@ defmodule Bex.Format do
 
   # --- Expando substitution ---
 
-  defp expand_once(str, args, ctx) do
+  defp expand_once(str, args, ctx, depth) do
     Regex.replace(~r/\$(?:\*|[0-9]+-?|[A-Za-z_][A-Za-z0-9_]*|\$)/, str, fn match ->
       case match do
         "$$" ->
@@ -107,7 +138,9 @@ defmodule Bex.Format do
                 Map.has_key?(ctx, upper) -> Map.fetch!(ctx, upper)
                 Map.has_key?(ctx, rest) -> Map.fetch!(ctx, rest)
                 (v = Store.get_var(upper, "")) != "" -> v
-                (f = Store.get_fset(upper, "")) != "" -> f
+                depth >= 4 -> ""
+                (f = Store.get_fset(upper, "")) != "" -> expand_once(f, args, ctx, depth + 1)
+                upper == "BANNER" -> "%K4*%K%K0*%K%K12*%K"
                 true -> ""
               end
           end

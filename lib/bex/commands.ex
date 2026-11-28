@@ -18,7 +18,7 @@ defmodule Bex.Commands do
 
   @known_commands ~w(
     server acp cancel disconnect join part msg me nick topic names who raw quote
-    window win fset theme on alias set echo load demo servers help quit
+    window win fset theme on hooks off alias set echo load demo servers help quit
   )
 
   def known_commands, do: @known_commands
@@ -116,7 +116,8 @@ defmodule Bex.Commands do
       "  %K09/window new|kill|split|unsplit|next|prev|clear|<n>%K  Manage ircII windows",
       "  %K09/theme [bitchx|bx|paper|porcelain|splash3]%K  Switch 24-bit theme",
       "  %K09/fset [NAME [value]]%K          View/edit FSET & PALETTE_00..98 (%K4*%K%K0*%K%K12*%K)",
-      "  %K09/on [^]event \"glob\" { cmd }%K   Register event hook (^ suppresses default)",
+      "  %K09/on [serial] [^]event \"glob\" { cmd }%K  Hook an event (^ hides default; public msg join ... any)",
+      "  %K09/hooks%K | %K09/off id%K               List hooks | remove one",
       "  %K09/alias name { cmd }%K           Define slash alias with $0/$1-/$*",
       "  %K09/demo start [20] | stop%K       Stress-test TUI with N concurrent BEAM agents",
       "  %K14Keys:%K Alt+1..9 jump win | Ctrl+X next win | PgUp/PgDn scroll | Tab complete | Ctrl+C quit"
@@ -148,7 +149,7 @@ defmodule Bex.Commands do
   end
 
   defp dispatch_cmd("server", "") do
-    sys_msg("Usage: /server <host> [[+]port] [nick]  (e.g. /server irc.libera.chat +6697 sERFR97)")
+    sys_msg("Usage: /server <host> [[+]port] [nick]  (default +6697 TLS; /set SASL_USER, SASL_PASS, TLS_VERIFY off)")
   end
 
   defp dispatch_cmd("server", rest) do
@@ -160,7 +161,7 @@ defmodule Bex.Commands do
     {port, tls?} =
       case port_arg do
         nil ->
-          {6667, false}
+          {6697, true}
 
         "+" <> p ->
           case Integer.parse(p) do
@@ -185,7 +186,15 @@ defmodule Bex.Commands do
         :ok
     end
 
-    case Transport.start_transport(IRC, id: id, host: host, port: port, tls?: tls?, nick: nick) do
+    sasl =
+      case {Store.get_var("SASL_USER", ""), Store.get_var("SASL_PASS", "")} do
+        {u, p} when u != "" and p != "" -> {u, p}
+        _ -> nil
+      end
+
+    tls_verify = Store.get_var("TLS_VERIFY", "on") not in ["off", "0", "false"]
+
+    case Transport.start_transport(IRC, id: id, host: host, port: port, tls?: tls?, nick: nick, sasl: sasl, tls_verify: tls_verify) do
       {:ok, _pid} ->
         ref = Windows.new_window(transport_id: id, target: nil, name: id)
         sys_msg("Opened window #{ref} for IRC transport #{id} (#{host}:#{port}#{if tls?, do: " TLS", else: ""})")
@@ -440,19 +449,36 @@ defmodule Bex.Commands do
     end
   end
 
-  defp dispatch_cmd("on", "") do
+  defp dispatch_cmd("on", ""), do: dispatch_cmd("hooks", "")
+
+  defp dispatch_cmd("hooks", _rest) do
     hooks = Store.list_hooks()
 
     if hooks == [] do
-      sys_msg("No /ON hooks registered. Example: /on ^privmsg \"*ping*\" { echo %K09PONG!%K $* }")
+      sys_msg("No /ON hooks registered. Example: /on ^public \"*ping*\" { echo %K09PONG!%K $* }")
     else
-      for {et, h} <- hooks do
+      for h <- hooks do
         prefix = if h.suppress?, do: "^", else: ""
-        sys_msg("ON #{prefix}#{et} \"#{h.pattern}\" { #{h.body} }")
+        serial = if h.serial != 0, do: "#{h.serial} ", else: ""
+        body = if h.fun, do: "<fun>", else: h.body
+        sys_msg("##{h.id} ON #{serial}#{prefix}#{h.type} \"#{h.pattern || "*"}\" { #{Format.escape(body || "")} }")
       end
     end
 
     :ok
+  end
+
+  defp dispatch_cmd("off", rest) do
+    case Integer.parse(String.trim_leading(rest, "#")) do
+      {id, ""} ->
+        case Store.delete_hook(id) do
+          :ok -> sys_msg("Removed hook ##{id}")
+          {:error, :not_found} -> sys_err("No hook ##{id} (/hooks lists them)")
+        end
+
+      _ ->
+        sys_msg("Usage: /off <id>  (/hooks lists ids)")
+    end
   end
 
   defp dispatch_cmd("on", rest) do
@@ -463,14 +489,20 @@ defmodule Bex.Commands do
         sys_msg("Removed #{count} hook(s) for #{event_name}")
 
       true ->
-        case Regex.run(~r/^(\^?)([A-Za-z_]+)\s+"([^"]*)"\s*\{(.*)\}\s*$/s, rest) do
-          [_, sup, ev_name, pat, body] ->
-            et = normalize_event_type(ev_name)
-            Store.put_hook(et, pat, sup == "^", String.trim(body))
-            sys_msg("Registered ON #{sup}#{et} \"#{pat}\"")
+        case Regex.run(~r/^(?:(-?\d+)\s+)?(\^?)([A-Za-z_]+)\s+"([^"]*)"\s*\{(.*)\}\s*$/s, rest) do
+          [_, serial, sup, ev_name, pat, body] ->
+            case normalize_event_type(ev_name) do
+              nil ->
+                sys_err("Unknown event #{ev_name}. Events: #{Enum.join(Bex.Hooks.types(), " ")}")
+
+              et ->
+                serial = if serial == "", do: 0, else: String.to_integer(serial)
+                id = Store.put_hook(et, pat, sup == "^", String.trim(body), serial: serial)
+                sys_msg("Registered hook ##{id}: ON #{sup}#{et} \"#{pat}\"")
+            end
 
           _ ->
-            sys_msg("Usage: /on [^]event \"pattern\" { commands }  |  /on -event")
+            sys_msg("Usage: /on [serial] [^]event \"pattern\" { commands }  |  /on -event  |  /off id")
         end
     end
   end
@@ -626,24 +658,13 @@ defmodule Bex.Commands do
   end
 
   defp normalize_event_type(name) do
-    case String.downcase(name) do
-      "public" -> :privmsg
-      "privmsg" -> :privmsg
-      "msg" -> :privmsg
-      "action" -> :action
-      "notice" -> :notice
-      "join" -> :join
-      "part" -> :part
-      "quit" -> :quit
-      "nick" -> :nick
-      "topic" -> :topic
-      "names" -> :names
-      "numeric" -> :numeric
-      "raw" -> :raw
-      "system" -> :system
-      "error" -> :error
-      "all" -> :all
-      other -> String.to_atom(other)
+    name = String.downcase(name)
+    known = Enum.find(Bex.Hooks.types(), &(Atom.to_string(&1) == name))
+
+    cond do
+      name == "all" -> :any
+      known -> known
+      true -> nil
     end
   end
 

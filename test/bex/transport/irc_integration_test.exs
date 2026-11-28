@@ -14,6 +14,8 @@ defmodule Bex.Transport.IRCIntegrationTest do
     server_pid =
       spawn_link(fn ->
         {:ok, client} = :gen_tcp.accept(listen, 5_000)
+        {:ok, cap_line} = :gen_tcp.recv(client, 0, 5_000)
+        send(parent, {:ircd_cap, cap_line})
         {:ok, nick_line} = :gen_tcp.recv(client, 0, 5_000)
         {:ok, user_line} = :gen_tcp.recv(client, 0, 5_000)
         send(parent, {:ircd_got, nick_line, user_line})
@@ -47,6 +49,7 @@ defmodule Bex.Transport.IRCIntegrationTest do
         nick: "testape"
       )
 
+    assert_receive {:ircd_cap, "CAP LS 302\r\n"}, 2_000
     assert_receive {:ircd_got, "NICK testape\r\n", "USER bex 0 * :Bex Elixir/ExRatatui Client\r\n"}, 2_000
     assert_receive {:ircd_pong, "PONG :token123\r\n"}, 2_000
 

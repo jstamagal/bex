@@ -79,12 +79,31 @@ defmodule Bex.Windows do
     GenServer.cast(__MODULE__, {:append_ref, refnum, formatted_markup})
   end
 
-  def append_target(transport_id, target, formatted_markup) do
-    GenServer.cast(__MODULE__, {:append_target, transport_id, target, formatted_markup})
+  @doc """
+  Append to the window bound to `{transport_id, target}` (made if missing;
+  `nil` target is status). `level` marks an unseen window: `nil` leaves its
+  flag alone, `:activity` raises it, `:highlight` raises it to highlight.
+  """
+  def append_target(transport_id, target, formatted_markup, level \\ :activity) do
+    GenServer.cast(__MODULE__, {:append_target, transport_id, target, formatted_markup, level})
   end
 
-  def append_active(formatted_markup) do
-    GenServer.cast(__MODULE__, {:append_active, formatted_markup})
+  def append_active(formatted_markup, level \\ nil) do
+    GenServer.cast(__MODULE__, {:append_active, formatted_markup, level})
+  end
+
+  @doc "Append to the active window unless it is status (for lines already sent to status)."
+  def append_active_not_status(formatted_markup) do
+    GenServer.cast(__MODULE__, {:append_active_not_status, formatted_markup})
+  end
+
+  @doc """
+  Quit/nick lines: append to every window of `transport_id` whose nicklist
+  has `nick` (status when none does), then `:remove` the nick or
+  `{:rename, new}` it there.
+  """
+  def member_line(transport_id, nick, formatted_markup, op) do
+    GenServer.cast(__MODULE__, {:member_line, transport_id, nick, formatted_markup, op})
   end
 
   def ensure_target(transport_id, target, opts \\ []) do
@@ -362,15 +381,57 @@ defmodule Bex.Windows do
     {:noreply, state |> push_line(target_ref, markup) |> mark_dirty()}
   end
 
-  def handle_cast({:append_active, markup}, state) do
-    {:noreply, state |> push_line(state.active, markup) |> mark_dirty()}
+  def handle_cast({:append_active, markup, level}, state) do
+    {:noreply, state |> push_line(state.active, markup, level) |> mark_dirty()}
   end
 
-  def handle_cast({:append_target, _transport_id, nil, markup}, state) do
-    {:noreply, state |> push_line(1, markup) |> mark_dirty()}
+  def handle_cast({:append_active_not_status, markup}, state) do
+    state = if state.active == 1, do: state, else: push_line(state, state.active, markup, nil)
+    {:noreply, mark_dirty(state)}
   end
 
-  def handle_cast({:append_target, transport_id, target, markup}, state) do
+  def handle_cast({:member_line, transport_id, nick, markup, op}, state) do
+    clean = nick |> strip_nick_prefix() |> String.downcase()
+
+    refs =
+      for {ref, w} <- state.windows,
+          w.transport_id == transport_id,
+          Enum.any?(w.nicks, &(String.downcase(strip_nick_prefix(&1)) == clean)),
+          do: ref
+
+    state =
+      case refs do
+        [] -> push_line(state, 1, markup, nil)
+        refs -> Enum.reduce(refs, state, &push_line(&2, &1, markup, nil))
+      end
+
+    windows =
+      Enum.reduce(refs, state.windows, fn ref, acc ->
+        Map.update!(acc, ref, fn w ->
+          nicks =
+            Enum.flat_map(w.nicks, fn n ->
+              if String.downcase(strip_nick_prefix(n)) == clean do
+                case op do
+                  :remove -> []
+                  {:rename, new} -> [String.replace_suffix(n, strip_nick_prefix(n), "") <> new]
+                end
+              else
+                [n]
+              end
+            end)
+
+          %{w | nicks: nicks}
+        end)
+      end)
+
+    {:noreply, mark_dirty(%{state | windows: windows})}
+  end
+
+  def handle_cast({:append_target, _transport_id, nil, markup, level}, state) do
+    {:noreply, state |> push_line(1, markup, level) |> mark_dirty()}
+  end
+
+  def handle_cast({:append_target, transport_id, target, markup, level}, state) do
     {ref, state} =
       case find_refnum(state.windows, transport_id, target) do
         nil ->
@@ -382,7 +443,7 @@ defmodule Bex.Windows do
           {r, state}
       end
 
-    {:noreply, state |> push_line(ref, markup) |> mark_dirty()}
+    {:noreply, state |> push_line(ref, markup, level) |> mark_dirty()}
   end
 
   def handle_cast({:set_topic, transport_id, target, topic}, state) do
@@ -465,7 +526,7 @@ defmodule Bex.Windows do
     %{state | dirty?: true}
   end
 
-  defp push_line(state, ref, markup) do
+  defp push_line(state, ref, markup, level \\ :activity) do
     line = Format.to_line(markup)
     char_len = line_char_len(line)
     entry = {markup, line, char_len, state.theme_version}
@@ -492,10 +553,11 @@ defmodule Bex.Windows do
           end
 
         activity =
-          if ref == state.active or ref == state.split do
-            :none
-          else
-            :activity
+          cond do
+            ref == state.active or ref == state.split -> :none
+            level == :highlight -> :highlight
+            level == :activity and w.activity == :none -> :activity
+            true -> w.activity
           end
 
         %{

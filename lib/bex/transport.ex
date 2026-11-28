@@ -53,6 +53,33 @@ defmodule Bex.Transport do
     |> Enum.sort_by(&elem(&1, 0))
   end
 
+  @doc """
+  `GenServer.call/2` for transport API functions. While a hook runs, the
+  event it handles (`:bex_cause` in the process dictionary) rides along, and
+  the transport's `{:bex_cause, cause, msg}` clause puts it back with
+  `with_cause/2`, so events the transport makes carry the causation chain.
+  """
+  def call(pid, msg) do
+    case Process.get(:bex_cause) do
+      nil -> GenServer.call(pid, msg)
+      cause -> GenServer.call(pid, {:bex_cause, cause, msg})
+    end
+  end
+
+  def with_cause(cause, fun) do
+    Process.put(:bex_cause, cause)
+
+    try do
+      fun.()
+    after
+      Process.delete(:bex_cause)
+    end
+  end
+
+  @doc "True for IRC channel names (`#`, `&`, `!`, `+` prefixes)."
+  def channel?(<<c, _::binary>>) when c in [?#, ?&, ?!, ?+], do: true
+  def channel?(_), do: false
+
   @spec dispatch(String.t(), atom(), list()) :: term()
   def dispatch(id, fun, args) do
     case lookup(id) do
