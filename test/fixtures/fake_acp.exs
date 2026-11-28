@@ -10,11 +10,18 @@ defmodule FakeAcp do
   end
 
   defp handle(%{"id" => id, "method" => "initialize"}) do
-    out(%{jsonrpc: "2.0", id: id, result: %{protocolVersion: 1, agentInfo: %{name: "fake", version: "9"}, agentCapabilities: %{}}})
+    out(%{jsonrpc: "2.0", id: id, result: %{protocolVersion: 1, agentInfo: %{name: "fake", version: "9"}, agentCapabilities: %{promptCapabilities: %{image: true}}}})
   end
 
   defp handle(%{"id" => id, "method" => "session/new"}) do
     out(%{jsonrpc: "2.0", id: id, result: %{sessionId: "s1"}})
+  end
+
+  # A prompt whose text starts with "blocks" answers with what it received.
+  defp handle(%{"id" => id, "method" => "session/prompt", "params" => %{"prompt" => [%{"text" => "blocks" <> _ = text} | images]}}) do
+    kinds = Enum.map_join(images, ",", &"#{&1["type"]}:#{&1["mimeType"]}:#{byte_size(Base.decode64!(&1["data"]))}")
+    update(%{sessionUpdate: "agent_message_chunk", content: %{type: "text", text: "got #{byte_size(text)} bytes [#{kinds}]\n"}})
+    out(%{jsonrpc: "2.0", id: id, result: %{stopReason: "end_turn"}})
   end
 
   defp handle(%{"id" => id, "method" => "session/prompt", "params" => %{"prompt" => [%{"text" => text}]}}) do

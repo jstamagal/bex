@@ -32,8 +32,25 @@ ACP session, started in the directory you ran `bex` from.
 
 - Type in the channel to prompt. While a turn runs, more lines queue.
 - The agent answers under its own nick, one line at a time. Thoughts print
-  as notices, tool calls as actions, tool results as notices.
-- Tool permission requests are allowed automatically; each prints an `auto-allowed` notice.
+  dimmed and italic (`┊`). A tool call is one row, `▸ shell uname -a`, and
+  its result sits under it, `⎣ Linux yoda …`, at most three rows plus a
+  `… N more lines` count; a failed call or nonzero exit shows `⎣ ✗` in red.
+  The row formats are the `TOOL_CALL`, `TOOL_OK`, `TOOL_FAIL`, `TOOL_MORE`
+  and `THOUGHT` fsets.
+- Tool permission requests are allowed automatically and print nothing; an
+  agent that offers no allow option is refused with an error line.
+- The input bar grows with what you type, up to a third of the screen, and
+  scrolls so the cursor line is always visible.
+- Paste works like js. A small paste goes in as text (line breaks show as
+  `↵`). A paste over `PASTE_COLLAPSE_LINES` lines (10) or
+  `PASTE_COLLAPSE_CHARS` characters (1000) shows as `[paste #1 +40 lines]`;
+  the agent gets the full text, your own echo keeps the marker. `/set` either
+  to 0 for no limit.
+- `Ctrl+V`, or pasting while the clipboard holds a picture, reads the
+  clipboard image (`wl-paste`, else `xclip`, or `/set PASTE_IMAGE_COMMAND`)
+  and inserts `[image #1]`; the agent gets the image itself. Backspace after
+  a marker deletes the whole marker. On IRC a paste goes out one message per
+  line, markers expanded; images stay as their marker text.
 - `/cancel` stops the turn and drops the queue. `/join #other` on the agent's
   window opens a second session, `/part` closes one, `/disconnect` stops the
   agent.

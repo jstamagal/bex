@@ -77,6 +77,7 @@ defmodule Bex.Transport.ACP do
       nick: Keyword.get(opts, :nick, System.get_env("USER", "you")),
       agent: id,
       version: nil,
+      images?: false,
       connected?: false,
       port: nil,
       buf: [],
@@ -284,7 +285,8 @@ defmodule Bex.Transport.ACP do
           end
 
         reply(st, id, %{outcome: outcome})
-        emit(st, :notice, chan, "auto-allowed #{title}", source: st.agent, meta: %{acp: :permission})
+        # The tool call is already on screen; say so only when it was refused.
+        if outcome.outcome == "cancelled", do: emit(st, :error, chan, "#{st.agent} asked to run #{title}; no allow option, refused")
         st
     end
   end
@@ -310,27 +312,32 @@ defmodule Bex.Transport.ACP do
 
   defp update("agent_thought_chunk", %{"content" => %{"text" => t}}, chan, st), do: stream(st, chan, :thought, t)
 
+  # One action per tool call: the tool's name in meta, a one-line summary of
+  # its input as the text ("uname -a", a path, a URL).
   defp update("tool_call", u, chan, st) do
     st = flush(st, chan)
     title = u["title"] || "a tool"
-    input = if u["rawInput"], do: " " <> preview(JSON.encode!(u["rawInput"])), else: ""
-    emit(st, :action, chan, "runs #{title}#{input}", source: st.agent, meta: %{acp: :tool_call, id: u["toolCallId"]})
+    meta = %{acp: :tool_call, id: u["toolCallId"], tool: title}
+    emit(st, :action, chan, input_summary(u["rawInput"]), source: st.agent, meta: meta)
     put_tool(st, chan, u["toolCallId"], title)
   end
 
+  # One notice per finished tool call. Text is the output with transport
+  # headers removed, newlines kept; meta carries the tool and status.
   defp update("tool_call_update", %{"status" => status} = u, chan, st) when status in ["completed", "failed"] do
     st = flush(st, chan)
     title = get_in(st.sessions, [chan, :tools, u["toolCallId"]]) || u["title"] || "tool"
 
-    out =
+    {out, exit_code} =
       u
       |> Map.get("content", [])
       |> List.wrap()
-      |> Enum.map_join(" ", &(get_in(&1, ["content", "text"]) || ""))
-      |> String.trim()
+      |> Enum.map_join("\n", &(get_in(&1, ["content", "text"]) || ""))
+      |> clean_output()
 
-    out = if out == "", do: "", else: ": " <> preview(out)
-    emit(st, :notice, chan, "#{title} #{status}#{out}", source: st.agent, meta: %{acp: :tool_result})
+    status = if status == "completed" and exit_code not in [nil, 0], do: "failed", else: status
+    meta = %{acp: :tool_result, id: u["toolCallId"], tool: title, status: status, exit: exit_code}
+    emit(st, :notice, chan, out, source: st.agent, meta: meta)
     st
   end
 
@@ -339,7 +346,8 @@ defmodule Bex.Transport.ACP do
   defp answered(:initialize, result, st) do
     agent = get_in(result, ["agentInfo", "name"]) || st.agent
     version = get_in(result, ["agentInfo", "version"])
-    st = %{st | agent: agent, version: version, connected?: true}
+    images? = get_in(result, ["agentCapabilities", "promptCapabilities", "image"]) == true
+    st = %{st | agent: agent, version: version, images?: images?, connected?: true}
     emit(st, :connected, nil, "#{agent}#{if version, do: " " <> version, else: ""} speaks ACP v#{result["protocolVersion"]}")
     open_session(st, "#" <> agent)
   end
@@ -387,10 +395,28 @@ defmodule Bex.Transport.ACP do
 
   defp new_session(sid), do: %{sid: sid, busy: false, queue: [], text: "", thought: "", tools: %{}}
 
+  # `text` is the line as typed: `[paste #N …]` markers expand to the kept
+  # text, and each `[image #N]` it names goes along as an image block when
+  # the agent said it takes images.
   defp prompt(st, chan, text) do
     s = st.sessions[chan]
     st = put_session(st, chan, %{s | busy: true})
-    request(st, "session/prompt", %{sessionId: s.sid, prompt: [%{type: "text", text: text}]}, {:prompt, chan})
+    request(st, "session/prompt", %{sessionId: s.sid, prompt: prompt_blocks(st, chan, text)}, {:prompt, chan})
+  end
+
+  defp prompt_blocks(st, chan, text) do
+    images = Bex.Pastes.images(text)
+
+    if images != [] and not st.images? do
+      emit(st, :error, chan, "#{st.agent} takes no images; sent #{Enum.map_join(images, " ", &elem(&1, 0))} as text only")
+    end
+
+    image_blocks =
+      if st.images?,
+        do: for({_marker, mime, bytes} <- images, do: %{type: "image", mimeType: mime, data: Base.encode64(bytes)}),
+        else: []
+
+    [%{type: "text", text: Bex.Pastes.expand(text)} | image_blocks]
   end
 
   defp turn_done(st, chan) do
@@ -471,6 +497,46 @@ defmodule Bex.Transport.ACP do
   defp label(other), do: inspect(other)
 
   defp short(sid), do: String.slice(sid, 0, 8)
+
+  # Input keys that say what a call does, most telling first.
+  @summary_keys ~w(command cmd file_path path url query pattern target name code)
+
+  @doc false
+  def input_summary(nil), do: ""
+  def input_summary(input) when is_binary(input), do: preview(input)
+
+  def input_summary(input) when is_map(input) do
+    case Enum.find_value(@summary_keys, &summary_value(input[&1])) do
+      nil -> if map_size(input) == 0, do: "", else: preview(JSON.encode!(input))
+      value -> preview(value)
+    end
+  end
+
+  def input_summary(input), do: preview(JSON.encode!(input))
+
+  defp summary_value(v) when is_binary(v) and v != "", do: v
+  defp summary_value(v) when is_list(v) and v != [], do: Enum.map_join(v, " ", &to_string/1)
+  defp summary_value(_), do: nil
+
+  @doc false
+  # Drops js's shell header (`shell=… exit=N note=…` and `--- stdout ---`
+  # markers) and returns {output, exit code or nil}.
+  def clean_output(text) do
+    exit_code =
+      case Regex.run(~r/^exit=(-?\d+)\s*$/m, text) do
+        [_, n] -> String.to_integer(n)
+        _ -> nil
+      end
+
+    out =
+      text
+      |> String.split("\n")
+      |> Enum.reject(&Regex.match?(~r/^(?:shell|exit|note)=\S*.*$|^--- (?:stdout|stderr) ---\s*$/, &1))
+      |> Enum.join("\n")
+      |> String.trim()
+
+    {out, exit_code}
+  end
 
   defp preview(text) do
     text = String.replace(text, ~r/\s+/, " ")

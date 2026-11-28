@@ -187,6 +187,43 @@ defmodule Bex.Hooks do
     e -> Windows.append(1, line("ERROR", ["render #{ev.type}: #{Exception.message(e)}"], ev))
   end
 
+  # ACP agents: a tool call is one row, its result is up to @result_rows rows
+  # under it, thoughts are dimmed so they don't read as the agent talking.
+  @result_rows 3
+  @result_cols 240
+
+  defp default_handle(%Event{type: :action, meta: %{acp: :tool_call, tool: tool}} = ev) do
+    Windows.append_target(ev.transport_id, ev.target, show("TOOL_CALL", [tool, ev.text], ev))
+  end
+
+  defp default_handle(%Event{type: :notice, meta: %{acp: :tool_result} = meta} = ev) do
+    fset = if meta[:status] == "failed", do: "TOOL_FAIL", else: "TOOL_OK"
+    exit_note = if meta[:exit] not in [nil, 0], do: "exit #{meta[:exit]}", else: nil
+
+    lines =
+      (ev.text || "")
+      |> String.split("\n")
+      |> Enum.map(&String.trim_trailing/1)
+      |> Enum.reject(&(&1 == ""))
+
+    {shown, hidden} = Enum.split(lines, @result_rows)
+    more = if hidden != [], do: ["… #{length(hidden)} more lines"], else: []
+
+    rows =
+      case [exit_note | shown] |> Enum.reject(&is_nil/1) do
+        [] -> ["done"]
+        rows -> rows
+      end ++ more
+
+    [first | rest] = Enum.map(rows, &clip(&1, @result_cols))
+    Windows.append_target(ev.transport_id, ev.target, show(fset, [first], ev))
+    Enum.each(rest, &Windows.append_target(ev.transport_id, ev.target, show("TOOL_MORE", [&1], ev)))
+  end
+
+  defp default_handle(%Event{type: :notice, meta: %{acp: :thought}} = ev) do
+    Windows.append_target(ev.transport_id, ev.target, show("THOUGHT", [ev.source || "?", ev.text || ""], ev))
+  end
+
   defp default_handle(%Event{type: t} = ev) when t in [:privmsg, :action] do
     own? = own?(ev)
     private? = not Transport.channel?(ev.target || "")
@@ -211,7 +248,12 @@ defmodule Bex.Hooks do
 
     # A private message lives in a window named for the other party.
     window = if private? and not own?, do: ev.source, else: ev.target
-    Windows.append_target(ev.transport_id, window, line(name, [ev.source || "?", ev.target || "", txt(ev)], ev), level)
+
+    # A multi-line message (a paste sent to an agent) prints one row per line.
+    for row <- split_rows(ev.text || "") do
+      l = line(name, [ev.source || "?", ev.target || "", Format.irc_to_markup(row)], ev)
+      Windows.append_target(ev.transport_id, window, l, level)
+    end
   end
 
   defp default_handle(%Event{type: :notice} = ev) do
@@ -325,6 +367,20 @@ defmodule Bex.Hooks do
 
   defp line(fset, args, ev) do
     Format.expand(Store.get_fset(fset, "$*"), Enum.map(args, &to_string/1), event_ctx(ev))
+  end
+
+  # Arguments are escaped so `%` in a message prints as written.
+  defp show(fset, args, ev), do: Format.expand(Store.get_fset(fset), Enum.map(args, &Format.escape/1), event_ctx(ev))
+
+  defp split_rows(text) do
+    case text |> String.split(["\r\n", "\n", "\r"]) |> Enum.drop_while(&(&1 == "")) do
+      [] -> [""]
+      rows -> rows
+    end
+  end
+
+  defp clip(text, cols) do
+    if String.length(text) > cols, do: String.slice(text, 0, cols - 1) <> "…", else: text
   end
 
   defp event_ctx(%Event{} = ev) do

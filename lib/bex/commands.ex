@@ -129,7 +129,7 @@ defmodule Bex.Commands do
       "  %K09/alias name { cmd }%K           Define slash alias with $0/$1-/$*",
       "  %K09/demo [n] [fast|insane] | stop%K  Flood the local bus with n BEAM agents",
       "  %K09/stats%K | %K09/version%K            Frames/lines/memory | versions",
-      "  %K14Keys:%K Alt+1..0 jump win | Ctrl+N/P/X next/prev | PgUp/PgDn scroll | Tab complete (again cycles) | Ctrl+C clear line, quit when empty",
+      "  %K14Keys:%K Alt+1..0 jump win | Ctrl+N/P/X next/prev | PgUp/PgDn scroll | Tab complete (again cycles) | Ctrl+V paste image | Ctrl+C clear line, quit when empty",
       "  %K14Edit:%K Ctrl+A/E/B/F/D/K/U/W/Y | Alt+B/F/D/Backspace | Ctrl+Left/Right word"
     ]
 

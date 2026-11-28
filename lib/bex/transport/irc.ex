@@ -182,22 +182,13 @@ defmodule Bex.Transport.IRC do
     {:reply, reply, state}
   end
 
+  # A multi-line (pasted) message goes out as one PRIVMSG per non-empty line.
   def handle_call({:send_msg, target, text}, _from, state) do
-    with :ok <- send_chunks(state, "PRIVMSG", target, text) do
-      own(state, :privmsg, target, text)
-      {:reply, :ok, state}
-    else
-      err -> {:reply, err, state}
-    end
+    {:reply, send_lines(state, "PRIVMSG", :privmsg, target, text), state}
   end
 
   def handle_call({:send_notice, target, text}, _from, state) do
-    with :ok <- send_chunks(state, "NOTICE", target, text) do
-      own(state, :notice, target, text)
-      {:reply, :ok, state}
-    else
-      err -> {:reply, err, state}
-    end
+    {:reply, send_lines(state, "NOTICE", :notice, target, text), state}
   end
 
   def handle_call({:send_action, target, text}, _from, state) do
@@ -516,6 +507,25 @@ defmodule Bex.Transport.IRC do
   defp sys(state, text), do: emit(state, :system, text: text)
 
   defp me?(state, nick), do: is_binary(nick) and String.downcase(nick) == String.downcase(state.nick || "")
+
+  # Pastes expand, each non-empty line goes out (chunked to fit 512 bytes) and
+  # echoes as its own row.
+  defp send_lines(state, cmd, type, target, text) do
+    text
+    |> Bex.Pastes.expand()
+    |> String.split(["\r\n", "\n", "\r"])
+    |> Enum.reject(&(String.trim(&1) == ""))
+    |> Enum.reduce_while(:ok, fn line, :ok ->
+      case send_chunks(state, cmd, target, line) do
+        :ok ->
+          own(state, type, target, line)
+          {:cont, :ok}
+
+        err ->
+          {:halt, err}
+      end
+    end)
+  end
 
   defp send_chunks(state, cmd, target, text) do
     text

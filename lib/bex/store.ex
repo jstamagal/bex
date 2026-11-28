@@ -13,6 +13,7 @@ defmodule Bex.Store do
   @aliases_table :bex_aliases
   @vars_table :bex_vars
   @nicks_table :bex_transport_nicks
+  @pastes_table :bex_pastes
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -26,6 +27,7 @@ defmodule Bex.Store do
     create_table(@aliases_table, :set)
     create_table(@vars_table, :set)
     create_table(@nicks_table, :set)
+    create_table(@pastes_table, :set)
     :persistent_term.put({Bex, :stats}, :counters.new(2, [:write_concurrency]))
 
     load_defaults()
@@ -37,6 +39,28 @@ defmodule Bex.Store do
   defp create_table(name, type) do
     if :ets.whereis(name) == :undefined do
       :ets.new(name, [type, :public, :named_table, read_concurrency: true, write_concurrency: true])
+    end
+  end
+
+  # --- Kept pastes and clipboard images (Bex.Pastes) ---
+
+  @doc """
+  Keep `value` as the next paste of `kind` (`:text` or `:image`) and return
+  its number, counted from 1 for the life of the VM, so a line recalled from
+  history still finds what its marker names.
+  """
+  @spec keep_paste(:text | :image, term()) :: pos_integer()
+  def keep_paste(kind, value) when kind in [:text, :image] do
+    n = :ets.update_counter(@pastes_table, {:count, kind}, 1, {{:count, kind}, 0})
+    :ets.insert(@pastes_table, {{kind, n}, value})
+    n
+  end
+
+  @spec paste(:text | :image, pos_integer()) :: term() | nil
+  def paste(kind, n) do
+    case :ets.lookup(@pastes_table, {kind, n}) do
+      [{_, value}] -> value
+      [] -> nil
     end
   end
 

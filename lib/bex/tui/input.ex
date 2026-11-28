@@ -50,12 +50,36 @@ defmodule Bex.TUI.Input do
     %{input | graphemes: left ++ added ++ right, cursor: c + length(added), history_idx: nil}
   end
 
+  @doc """
+  Inserts pasted text at the cursor. Line breaks are kept as `"\n"` (CRLF and
+  CR become LF), tabs become four spaces, other control characters are dropped.
+  """
+  @spec paste(t(), String.t()) :: t()
+  def paste(%__MODULE__{graphemes: g, cursor: c} = input, str) when is_binary(str) do
+    added =
+      str
+      |> String.replace(["\r\n", "\r"], "\n")
+      |> String.replace("\t", "    ")
+      |> String.graphemes()
+      |> Enum.reject(&control?/1)
+
+    {left, right} = Enum.split(g, c)
+    %{input | graphemes: left ++ added ++ right, cursor: c + length(added), history_idx: nil}
+  end
+
+  defp control?("\n"), do: false
+  defp control?(<<cp::utf8, _::binary>>), do: cp < 0x20 or cp == 0x7F
+  defp control?(_), do: false
+
   @spec backspace(t()) :: t()
   def backspace(%__MODULE__{cursor: 0} = input), do: input
 
+  # A paste or image marker right before the cursor goes as one piece, so a
+  # half-deleted marker never sends its literal text.
   def backspace(%__MODULE__{graphemes: g, cursor: c} = input) do
     {left, right} = Enum.split(g, c)
-    %{input | graphemes: Enum.drop(left, -1) ++ right, cursor: c - 1, history_idx: nil}
+    n = max(1, Bex.Pastes.trailing_marker_length(Enum.join(left)))
+    %{input | graphemes: Enum.drop(left, -n) ++ right, cursor: c - n, history_idx: nil}
   end
 
   @spec delete(t()) :: t()
@@ -214,26 +238,92 @@ defmodule Bex.TUI.Input do
     %{input | graphemes: Enum.take(g, s) ++ r ++ Enum.drop(g, c), cursor: s + length(r), tab: tab}
   end
 
-  @spec render_line(t(), String.t(), Style.t(), Style.t(), Style.t()) :: Line.t()
-  def render_line(%__MODULE__{graphemes: g, cursor: c}, prompt, prompt_style, text_style, cursor_style) do
+  @doc """
+  Lays the prompt and text out in rows of `width` terminal columns and keeps
+  the cursor in view: at most `max_rows` rows come back, scrolled so the row
+  holding the cursor is always one of them. Returns `{lines, total_rows}`,
+  where `total_rows` is how many rows the whole text needs.
+  """
+  @spec layout(t(), String.t(), pos_integer(), pos_integer(), Style.t(), Style.t(), Style.t()) ::
+          {[Line.t()], pos_integer()}
+  def layout(%__MODULE__{graphemes: g, cursor: c}, prompt, width, max_rows, prompt_style, text_style, cursor_style) do
+    width = max(2, width)
+    max_rows = max(1, max_rows)
     {left, right} = Enum.split(g, c)
-    left_str = Enum.join(left)
 
-    {cursor_char, tail_str} =
+    {cursor_g, tail} =
       case right do
-        [] -> {" ", ""}
-        [ch | rest] -> {ch, Enum.join(rest)}
+        [] -> {" ", []}
+        [ch | rest] -> {ch, rest}
       end
 
-    spans =
-      [
-        Span.new(prompt, style: prompt_style),
-        if(left_str != "", do: Span.new(left_str, style: text_style)),
-        Span.new(cursor_char, style: cursor_style),
-        if(tail_str != "", do: Span.new(tail_str, style: text_style))
-      ]
-      |> Enum.reject(&is_nil/1)
+    cells =
+      Enum.map(String.graphemes(prompt), &{&1, prompt_style, false}) ++
+        Enum.map(left, &{&1, text_style, false}) ++
+        [{cursor_g, cursor_style, true}] ++
+        Enum.map(tail, &{&1, text_style, false})
 
-    Line.new(spans)
+    rows = wrap_cells(cells, width)
+    total = length(rows)
+    cursor_row = Enum.find_index(rows, fn row -> Enum.any?(row, &elem(&1, 2)) end) || 0
+    shown = min(total, max_rows)
+    start = cursor_row |> Kernel.-(shown - 1) |> max(0) |> min(total - shown)
+
+    lines =
+      rows
+      |> Enum.slice(start, shown)
+      |> Enum.map(&row_line/1)
+
+    {lines, total}
+  end
+
+  @doc "Terminal columns a grapheme takes: 2 for wide CJK and emoji, else 1."
+  @spec grapheme_width(String.t()) :: 1 | 2
+  def grapheme_width(g) do
+    cp = g |> String.to_charlist() |> hd()
+
+    if (String.contains?(g, "\u{FE0F}") or wide?(cp)), do: 2, else: 1
+  end
+
+  defp wide?(cp) do
+    cp in 0x1100..0x115F or cp in 0x2E80..0x303E or cp in 0x3041..0x33FF or cp in 0x3400..0x4DBF or
+      cp in 0x4E00..0x9FFF or cp in 0xA000..0xA4CF or cp in 0xAC00..0xD7A3 or cp in 0xF900..0xFAFF or
+      cp in 0xFE30..0xFE4F or cp in 0xFF00..0xFF60 or cp in 0xFFE0..0xFFE6 or cp in 0x1F300..0x1F64F or
+      cp in 0x1F900..0x1F9FF or cp in 0x1F680..0x1F6FF or cp in 0x1FA70..0x1FAFF or cp in 0x20000..0x3FFFD or
+      cp in [0x231A, 0x231B, 0x23F0, 0x23F3, 0x2614, 0x2615, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4,
+             0x26C5, 0x26D4, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A, 0x270B, 0x2728,
+             0x274C, 0x274E, 0x2753, 0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF, 0x2B1B,
+             0x2B1C, 0x2B50, 0x2B55]
+  end
+
+  # Greedy wrap by display width; a wide grapheme that would straddle the
+  # edge starts the next row. A pasted line break shows as `↵` and ends its row.
+  defp wrap_cells(cells, width) do
+    {rows, row, _used} =
+      Enum.reduce(cells, {[], [], 0}, fn {g, style, cur?}, {rows, row, used} ->
+        cell = if g == "\n", do: {"↵", style, cur?}, else: {g, style, cur?}
+        w = grapheme_width(elem(cell, 0))
+
+        {rows, row, used} =
+          if used + w > width and row != [] do
+            {[Enum.reverse(row) | rows], [cell], w}
+          else
+            {rows, [cell | row], used + w}
+          end
+
+        if g == "\n", do: {[Enum.reverse(row) | rows], [], 0}, else: {rows, row, used}
+      end)
+
+    case row do
+      [] when rows != [] -> Enum.reverse(rows)
+      _ -> Enum.reverse([Enum.reverse(row) | rows])
+    end
+  end
+
+  defp row_line(row) do
+    row
+    |> Enum.chunk_by(fn {_, style, _} -> style end)
+    |> Enum.map(fn [{_, style, _} | _] = chunk -> Span.new(Enum.map_join(chunk, &elem(&1, 0)), style: style) end)
+    |> Line.new()
   end
 end
